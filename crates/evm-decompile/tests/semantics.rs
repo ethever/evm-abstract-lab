@@ -8,6 +8,9 @@ use evm_decompile::{
 };
 use std::collections::BTreeMap;
 
+#[path = "semantics/recovery_edges.rs"]
+mod recovery_edges;
+
 #[derive(Default)]
 struct Asm {
     bytes: Vec<u8>,
