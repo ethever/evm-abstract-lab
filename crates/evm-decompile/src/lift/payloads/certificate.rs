@@ -6,10 +6,20 @@ use std::collections::{BTreeMap, BTreeSet};
 mod data;
 mod prepared;
 
+#[cfg(test)]
 pub(in crate::lift) fn verify(
     ir: &Ir,
     program: &LiftedProgram,
     pay: &mut impl FnMut(usize) -> bool,
+) -> Option<bool> {
+    verify_with_source_facts(ir, program, pay, None)
+}
+
+pub(in crate::lift) fn verify_with_source_facts(
+    ir: &Ir,
+    program: &LiftedProgram,
+    pay: &mut impl FnMut(usize) -> bool,
+    facts: Option<&super::SourceFacts<'_>>,
 ) -> Option<bool> {
     if !pay(ir.runtime_bytecode.as_ref().map_or(0, Vec::len)) {
         return None;
@@ -28,7 +38,10 @@ pub(in crate::lift) fn verify(
     {
         return Some(false);
     }
-    let mut memory = Memory::new(ir, pay)?;
+    let mut memory = match facts {
+        Some(facts) => Memory::with_source_facts(ir, pay, facts)?,
+        None => Memory::new(ir, pay)?,
+    };
     let code_hash = if let Some(code) = &ir.runtime_bytecode {
         if code.len() != ir.bytecode_len || !memory.charge(code.len()) {
             return None;

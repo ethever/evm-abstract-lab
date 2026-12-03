@@ -1,5 +1,6 @@
 //! Transactional pure folds, entry-parameter projection and selective splitting.
 mod dead_parameters;
+mod dominance;
 
 use crate::{
     Completion, DiagnosticCode, EdgeRedirect, EntityId, ExitKind, FactScope, Ir, Progress,
@@ -260,57 +261,7 @@ pub(crate) fn dominators(
     ir: &Ir,
     owner: &mut Builder<impl FnMut(Progress)>,
 ) -> Option<BTreeMap<EntityId, BTreeSet<EntityId>>> {
-    let cells = ir.blocks.len().saturating_mul(ir.blocks.len());
-    if !owner.pay(cells.saturating_mul(16)) {
-        return None;
-    }
-    let all: BTreeSet<_> = ir.blocks.iter().map(|b| b.id).collect();
-    let mut dom: BTreeMap<_, _> = all
-        .iter()
-        .map(|id| {
-            (
-                *id,
-                if Some(*id) == ir.entry {
-                    BTreeSet::from([*id])
-                } else {
-                    all.clone()
-                },
-            )
-        })
-        .collect();
-    loop {
-        if !owner.pay(
-            all.len()
-                .saturating_mul(all.len().saturating_add(ir.edges.len()))
-                .saturating_add(1),
-        ) {
-            return None;
-        }
-        let mut changed = false;
-        for id in &all {
-            if Some(*id) == ir.entry {
-                continue;
-            }
-            let preds: Vec<_> = ir
-                .edges
-                .iter()
-                .filter(|e| e.to == *id)
-                .map(|e| e.from)
-                .collect();
-            let mut next = preds.first().map(|p| dom[p].clone()).unwrap_or_default();
-            for p in preds.iter().skip(1) {
-                next = next.intersection(&dom[p]).copied().collect();
-            }
-            next.insert(*id);
-            if dom[id] != next {
-                dom.insert(*id, next);
-                changed = true;
-            }
-        }
-        if !changed {
-            return Some(dom);
-        }
-    }
+    dominance::solve(ir, owner).map(|(dominators, _)| dominators)
 }
 // Remove already-natural backedges. Every remaining cyclic SCC needs splitting
 // or dispatcher lowering; this detects nested irreducibility inside outer loops.

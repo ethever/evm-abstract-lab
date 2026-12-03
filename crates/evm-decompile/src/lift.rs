@@ -241,7 +241,14 @@ struct Projector<'a, P> {
     optional_statements: BTreeSet<EntityId>,
     inline_weights: Vec<usize>,
 }
-fn project(ir: &Ir, mut pay: impl FnMut(usize) -> bool) -> Option<Projection<'_>> {
+fn project(ir: &Ir, pay: impl FnMut(usize) -> bool) -> Option<Projection<'_>> {
+    project_with_source_facts(ir, pay, None)
+}
+fn project_with_source_facts<'a>(
+    ir: &'a Ir,
+    mut pay: impl FnMut(usize) -> bool,
+    facts: Option<&payloads::SourceFacts<'a>>,
+) -> Option<Projection<'a>> {
     let proof = aliases::Copies::build(ir, &mut pay)?;
     let mut p = Projector {
         ir,
@@ -512,6 +519,7 @@ fn project(ir: &Ir, mut pay: impl FnMut(usize) -> bool) -> Option<Projection<'_>
                 id
             },
             &mut p.pay,
+            facts,
         )?;
     }
     guards::discover(ir, &mut p.result.program, &mut p.pay)?;

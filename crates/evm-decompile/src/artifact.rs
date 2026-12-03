@@ -7,7 +7,7 @@ use crate::{
     Statistics, StructuredKind, TransformEvent, Validation, ValidationCheck, ValidationStatus,
     ValueKind,
 };
-use evm_decompile_model::{Record, diff_ir, records};
+use evm_decompile_model::{IndexedRecords, Record};
 use evm_resource::WorkBudget;
 mod optional;
 #[cfg(test)]
@@ -116,10 +116,13 @@ impl<P: FnMut(Progress)> Builder<P> {
         builder
     }
     pub fn notify_phase(&mut self, phase: Phase) {
+        let changed_stage = self.progress.stage != self.artifact.current_stage;
         self.progress.phase = phase;
         self.progress.work = count(self.budget.used());
         self.progress.stage = self.artifact.current_stage;
-        if let Some(stage) = self.artifact.current() {
+        // Published snapshots are immutable. Metering can notify thousands of
+        // times while one stage stays current; count its bodies only at adoption.
+        if changed_stage && let Some(stage) = self.artifact.current() {
             self.progress.blocks = self.progress.blocks.max(count(stage.ir.blocks.len()));
             self.progress.operations = self.progress.operations.max(
                 stage
@@ -362,33 +365,35 @@ impl<P: FnMut(Progress)> Builder<P> {
             }
             stage.validation.checks.push(check);
         }
-        let changes = old
-            .map(|s| diff_ir(&s.ir, &stage.ir))
-            .unwrap_or_else(|| StageDiff {
-                added: records(&stage.ir).keys().copied().collect(),
-                ..StageDiff::default()
-            });
+        let indexed = IndexedRecords::new(&stage.ir);
+        let (changes, old_ids) = if let Some(old) = old {
+            let before = IndexedRecords::new(&old.ir);
+            (
+                indexed.diff_from(&before),
+                before.by_id.into_keys().collect::<BTreeSet<_>>(),
+            )
+        } else {
+            (
+                StageDiff {
+                    added: indexed.by_id.keys().copied().collect(),
+                    ..StageDiff::default()
+                },
+                BTreeSet::new(),
+            )
+        };
         let changed: BTreeSet<_> = changes.changed.iter().copied().collect();
-        let old_ids: BTreeSet<_> = old
-            .map(|s| records(&s.ir).keys().copied().collect())
-            .unwrap_or_default();
-        let all = records(&stage.ir);
+        let all = indexed.by_id;
         let event_id = self.artifact.events.len() as u64;
-        let prior_sources: BTreeMap<_, _> = self
-            .artifact
-            .mappings
-            .origins
-            .iter()
-            .filter(|o| Some(o.entity.stage) == previous)
-            .map(|o| (o.entity, o.source.clone()))
-            .collect();
-        let mut direct = BTreeMap::<EntityId, Vec<SourceSpan>>::new();
+        let mut direct = BTreeMap::<EntityId, SourceSpan>::new();
         let mut producer_index = BTreeMap::new();
         for b in &stage.ir.blocks {
-            direct.insert(b.id, b.source.into_iter().collect());
+            if let Some(span) = b.source {
+                direct.insert(b.id, span);
+            }
             for o in &b.operations {
-                let source: Vec<_> = o.source.into_iter().collect();
-                direct.insert(o.id, source.clone());
+                if let Some(span) = o.source {
+                    direct.insert(o.id, span);
+                }
                 for v in o
                     .outputs
                     .iter()
@@ -396,20 +401,17 @@ impl<P: FnMut(Progress)> Builder<P> {
                     .chain(o.memory_output)
                     .chain(o.effect_output)
                 {
-                    direct.insert(v, source.clone());
+                    if let Some(span) = o.source {
+                        direct.insert(v, span);
+                    }
                     producer_index.insert(v, o.id);
                 }
             }
         }
-        let mut origins = Vec::new();
-        let ancestry: BTreeMap<_, _> = all
-            .iter()
-            .map(|(entity, record)| {
-                let mut ids = inferred_parents(record);
-                ids.extend(parents.get(entity).into_iter().flatten().copied());
-                (*entity, ids)
-            })
-            .collect();
+        let mut origins = Vec::with_capacity(all.len());
+        // Only new intermediate parents require recursive ancestry. Most
+        // entities are preserved verbatim and point directly to the prior stage.
+        let mut ancestry = BTreeMap::<EntityId, Vec<EntityId>>::new();
         for (entity, record) in &all {
             if self.cancel.is_cancelled() {
                 self.stop(
@@ -419,39 +421,50 @@ impl<P: FnMut(Progress)> Builder<P> {
                 );
                 return None;
             }
-            let mut parent_ids = if old_ids.contains(entity) {
-                vec![*entity]
-            } else {
-                inferred_parents(record)
-            };
-            parent_ids.extend(parents.get(entity).into_iter().flatten().copied());
-            parent_ids.sort();
-            parent_ids.dedup();
             let mut refs = Vec::new();
             if let Some(stage) = previous {
-                // Newly constructed context parameters/edges can refer to a
-                // candidate context block, itself copied from an old block.
-                // Resolve that transformation ancestry to the prior snapshot;
-                // semantic phi/backedge dependencies are deliberately absent.
-                let mut seen = BTreeSet::new();
-                let mut resolved = BTreeSet::new();
-                while let Some(parent) = parent_ids.pop() {
+                if old_ids.contains(entity) && !parents.contains_key(entity) {
                     if !self.pay(1) {
                         return None;
                     }
-                    if old_ids.contains(&parent) {
-                        resolved.insert(parent);
-                    } else if seen.insert(parent)
-                        && let Some(ids) = ancestry.get(&parent)
-                    {
-                        parent_ids.extend_from_slice(ids);
+                    refs.push(EntityRef {
+                        stage,
+                        entity: *entity,
+                    });
+                } else {
+                    let mut parent_ids = if old_ids.contains(entity) {
+                        vec![*entity]
+                    } else {
+                        inferred_parents(record)
+                    };
+                    parent_ids.extend(parents.get(entity).into_iter().flatten().copied());
+                    parent_ids.sort_unstable();
+                    parent_ids.dedup();
+                    let mut seen = BTreeSet::new();
+                    let mut resolved = BTreeSet::new();
+                    while let Some(parent) = parent_ids.pop() {
+                        if !self.pay(1) {
+                            return None;
+                        }
+                        if old_ids.contains(&parent) {
+                            resolved.insert(parent);
+                        } else if seen.insert(parent)
+                            && let Some(record) = all.get(&parent)
+                        {
+                            let inherited = ancestry.entry(parent).or_insert_with(|| {
+                                let mut ids = inferred_parents(record);
+                                ids.extend(parents.get(&parent).into_iter().flatten().copied());
+                                ids
+                            });
+                            parent_ids.extend_from_slice(inherited);
+                        }
                     }
+                    refs.extend(
+                        resolved
+                            .into_iter()
+                            .map(|entity| EntityRef { stage, entity }),
+                    );
                 }
-                refs.extend(
-                    resolved
-                        .into_iter()
-                        .map(|entity| EntityRef { stage, entity }),
-                );
             }
             // Initial construction edges are a DAG: blocks precede parameters,
             // operations precede their results. Materialize producer ancestry.
@@ -469,8 +482,16 @@ impl<P: FnMut(Progress)> Builder<P> {
                     .map(|entity| EntityRef { stage: id, entity })
                     .collect();
             }
-            let mut source = direct.get(entity).cloned().unwrap_or_default();
+            let mut source: Vec<_> = direct.get(entity).copied().into_iter().collect();
             for parent in &refs {
+                // Origins are appended stage by stage in entity-ID order.
+                // Borrow the prior spans only while building this record.
+                let prior = &self.artifact.mappings.origins;
+                let spans = prior
+                    .binary_search_by_key(parent, |origin| origin.entity)
+                    .ok()
+                    .map(|i| prior[i].source.as_slice())
+                    .or_else(|| direct.get(&parent.entity).map(std::slice::from_ref));
                 // Keep structural links for inspection without copying an
                 // entire shared failure/pass/containing tree's spans into
                 // every guard. Predicate, block and edge spans anchor its row;
@@ -482,11 +503,7 @@ impl<P: FnMut(Progress)> Builder<P> {
                     // Retain one real source anchor per body/site. The checked
                     // source map keeps complete navigation without copying a
                     // whole subtree span list into every invocation's history.
-                    if let Some(span) = prior_sources
-                        .get(parent)
-                        .or_else(|| direct.get(&parent.entity))
-                        .and_then(|s| s.first())
-                    {
+                    if let Some(span) = spans.and_then(|s| s.first()) {
                         source.push(*span);
                     }
                     continue;
@@ -503,10 +520,7 @@ impl<P: FnMut(Progress)> Builder<P> {
                 {
                     continue;
                 }
-                if let Some(s) = prior_sources
-                    .get(parent)
-                    .or_else(|| direct.get(&parent.entity))
-                {
+                if let Some(s) = spans {
                     source.extend_from_slice(s);
                 }
             }

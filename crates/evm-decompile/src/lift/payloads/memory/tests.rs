@@ -85,6 +85,18 @@ fn only_the_complete_declared_transaction_scope_bounds_return_size() {
 }
 
 #[test]
+fn shared_source_facts_are_scoped_to_one_immutable_witness_and_one_payer() {
+    let ir = return_size(ExecutionDomain::EthereumTransactions, Some(Fork::Osaka));
+    let facts = SourceFacts::new(&ir, &mut |_| true).unwrap();
+    let mut fresh = Memory::new(&ir, |_| true).unwrap();
+    let mut reused = Memory::with_source_facts(&ir, |_| true, &facts).unwrap();
+    assert_eq!(fresh.word(EntityId(5)), reused.word(EntityId(5)));
+    let copied = ir.clone();
+    assert!(Memory::with_source_facts(&copied, |_| true, &facts).is_none());
+    assert!(Memory::with_source_facts(&ir, |_| false, &facts).is_none());
+}
+
+#[test]
 fn a_declared_bound_does_not_bypass_payment_or_cancellation() {
     let ir = return_size(ExecutionDomain::EthereumTransactions, Some(Fork::Osaka));
     let attempts = Cell::new(0);

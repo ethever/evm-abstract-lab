@@ -580,48 +580,73 @@ fn node_records<'a>(node: &'a StructuredNode, map: &mut BTreeMap<EntityId, Recor
 }
 #[doc(hidden)]
 pub fn diff_ir(old: &Ir, new: &Ir) -> StageDiff {
-    // Shared facts have no duplicate record identity. Attribute fact changes to
-    // their existing high block entity so stage diffs still expose metadata
-    // changes without inventing a second occurrence for the source block.
-    let old_facts: BTreeMap<_, _> = old
-        .lifted
-        .iter()
-        .flat_map(|p| &p.failures)
-        .map(|f| (f.block, (f.rank, f.payload)))
-        .collect();
-    let new_facts: BTreeMap<_, _> = new
-        .lifted
-        .iter()
-        .flat_map(|p| &p.failures)
-        .map(|f| (f.block, (f.rank, f.payload)))
-        .collect();
-    let fact_changes: BTreeSet<_> = new
-        .lifted
-        .iter()
-        .flat_map(|p| &p.blocks)
-        .filter(|b| old_facts.get(&b.block) != new_facts.get(&b.block))
-        .map(|b| b.id)
-        .collect();
-    let old = records(old);
-    let new = records(new);
-    StageDiff {
-        added: new
-            .keys()
-            .filter(|id| !old.contains_key(id))
-            .copied()
-            .collect(),
-        removed: old
-            .keys()
-            .filter(|id| !new.contains_key(id))
-            .copied()
-            .collect(),
-        changed: new
+    IndexedRecords::new(new).diff_from(&IndexedRecords::new(old))
+}
+
+/// Borrowed, ordered records of one immutable IR. Stage publication uses the
+/// same index for the diff, origins and occurrence validation.
+#[doc(hidden)]
+pub struct IndexedRecords<'a> {
+    ir: &'a Ir,
+    pub by_id: BTreeMap<EntityId, Record<'a>>,
+}
+impl<'a> IndexedRecords<'a> {
+    pub fn new(ir: &'a Ir) -> Self {
+        Self {
+            ir,
+            by_id: records(ir),
+        }
+    }
+    pub fn diff_from(&self, before: &Self) -> StageDiff {
+        let (old, new) = (before.ir, self.ir);
+        // Shared facts have no duplicate record identity. Attribute fact changes to
+        // their existing high block entity so stage diffs still expose metadata
+        // changes without inventing a second occurrence for the source block.
+        let old_facts: BTreeMap<_, _> = old
+            .lifted
             .iter()
-            .filter(|(id, r)| {
-                old.get(id)
-                    .is_some_and(|o| o != *r || fact_changes.contains(id))
-            })
-            .map(|(id, _)| *id)
-            .collect(),
+            .flat_map(|p| &p.failures)
+            .map(|f| (f.block, (f.rank, f.payload)))
+            .collect();
+        let new_facts: BTreeMap<_, _> = new
+            .lifted
+            .iter()
+            .flat_map(|p| &p.failures)
+            .map(|f| (f.block, (f.rank, f.payload)))
+            .collect();
+        let fact_changes: BTreeSet<_> = new
+            .lifted
+            .iter()
+            .flat_map(|p| &p.blocks)
+            .filter(|b| old_facts.get(&b.block) != new_facts.get(&b.block))
+            .map(|b| b.id)
+            .collect();
+        let mut old = before.by_id.iter().peekable();
+        let mut new = self.by_id.iter().peekable();
+        let mut diff = StageDiff::default();
+        while let (Some(&(old_id, old_record)), Some(&(new_id, new_record))) =
+            (old.peek(), new.peek())
+        {
+            match old_id.cmp(new_id) {
+                std::cmp::Ordering::Less => {
+                    diff.removed.push(*old_id);
+                    old.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    diff.added.push(*new_id);
+                    new.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    if old_record != new_record || fact_changes.contains(new_id) {
+                        diff.changed.push(*new_id);
+                    }
+                    old.next();
+                    new.next();
+                }
+            }
+        }
+        diff.removed.extend(old.map(|(id, _)| *id));
+        diff.added.extend(new.map(|(id, _)| *id));
+        diff
     }
 }

@@ -7,6 +7,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 mod memory;
+pub(in crate::lift) use memory::SourceFacts;
 use memory::{Memory, Word};
 mod bytes;
 use bytes::{overlap, terminal_range, writer_bytes};
@@ -17,7 +18,9 @@ pub(super) use construction::capsule_operation;
 use construction::data_construction_dependencies;
 pub(super) use prepared::consumer_operation;
 mod certificate;
+#[cfg(test)]
 pub(super) use certificate::verify;
+pub(super) use certificate::verify_with_source_facts;
 
 #[cfg(test)]
 mod tests;
@@ -27,8 +30,12 @@ pub(super) fn discover(
     program: &mut LiftedProgram,
     mut new_id: impl FnMut(Vec<EntityId>) -> EntityId,
     pay: &mut impl FnMut(usize) -> bool,
+    facts: Option<&SourceFacts<'_>>,
 ) -> Option<()> {
-    let mut memory = Memory::new(ir, pay)?;
+    let mut memory = match facts {
+        Some(facts) => Memory::with_source_facts(ir, pay, facts)?,
+        None => Memory::new(ir, pay)?,
+    };
     let code_hash = if let Some(code) = &ir.runtime_bytecode {
         if code.len() != ir.bytecode_len || !memory.charge(code.len()) {
             return None;

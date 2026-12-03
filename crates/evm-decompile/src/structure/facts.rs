@@ -350,9 +350,11 @@ pub(super) fn natural_loops(
             if !nodes.insert(id) {
                 continue;
             }
-            for e in ir.edges.iter().filter(|e| e.to == id) {
-                todo.push(e.from);
-            }
+            todo.extend(
+                facts.predecessors[facts.blocks[&id]]
+                    .iter()
+                    .map(|&index| ir.blocks[index].id),
+            );
         }
         loops
             .entry(header)
@@ -413,7 +415,7 @@ pub(super) fn natural_loops(
                 lp.exit = exits.first().copied();
                 return true;
             }
-            let Some(follow) = common_loop_follow(ir, lp, &exits, facts, graph_work, owner) else {
+            let Some(follow) = common_loop_follow(lp, &exits, facts, graph_work, owner) else {
                 return false;
             };
             if let Some(follow) = follow {
@@ -467,7 +469,6 @@ pub(super) fn natural_loops(
 }
 
 fn common_loop_follow(
-    ir: &Ir,
     lp: &Loop,
     exits: &BTreeSet<EntityId>,
     facts: &Facts,
@@ -481,15 +482,26 @@ fn common_loop_follow(
     for id in exits.iter().skip(1) {
         common = common.intersection(&facts.postdom[id]).copied().collect();
     }
-    let exit_distances: Vec<_> = exits.iter().map(|exit| distances(ir, *exit)).collect();
+    // A missing real follow is common for failure exits. Distance scans cannot
+    // create a postdominator, so reject that case before traversing each tail.
+    common.retain(|id| id.0 != 0 && !lp.nodes.contains(id));
+    if common.is_empty() {
+        return Some(None);
+    }
+    let exit_distances: Vec<_> = exits
+        .iter()
+        // The graph quote above already funds these walks. Keep cancellation
+        // checkpoints inside the indexed BFS without charging the visits twice.
+        .map(|exit| facts.indexed_distances(*exit, &mut |_| owner.pay(0)))
+        .collect::<Option<_>>()?;
     Some(
         common
             .into_iter()
-            .filter(|id| id.0 != 0 && !lp.nodes.contains(id))
             .filter_map(|id| {
+                let index = *facts.blocks.get(&id)?;
                 let distance = exit_distances
                     .iter()
-                    .map(|d| d.get(&id).copied())
+                    .map(|d| d[index])
                     .collect::<Option<Vec<_>>>()?;
                 Some((distance.into_iter().max().unwrap_or(0), id))
             })
@@ -502,18 +514,4 @@ pub(super) fn postdominators(
     owner: &mut Builder<impl FnMut(Progress)>,
 ) -> Option<BTreeMap<EntityId, BTreeSet<EntityId>>> {
     postdom::solve(ir, owner).map(|(post, _)| post)
-}
-pub(super) fn distances(ir: &Ir, start: EntityId) -> BTreeMap<EntityId, usize> {
-    let mut dist = BTreeMap::from([(start, 0)]);
-    let mut queue = VecDeque::from([start]);
-    while let Some(id) = queue.pop_front() {
-        let depth = dist[&id] + 1;
-        for e in ir.edges.iter().filter(|e| e.from == id) {
-            if let std::collections::btree_map::Entry::Vacant(slot) = dist.entry(e.to) {
-                slot.insert(depth);
-                queue.push_back(e.to);
-            }
-        }
-    }
-    dist
 }
