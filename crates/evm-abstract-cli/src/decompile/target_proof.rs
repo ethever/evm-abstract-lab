@@ -114,6 +114,7 @@ pub(super) struct Report {
     site_count: usize,
     exact_sites: usize,
     source_checked: bool,
+    source_failure: Option<source::Failure>,
     rejected_witnesses: Vec<(usize, String)>,
     sites: Vec<Site>,
 }
@@ -138,15 +139,24 @@ impl Report {
             site_count: 0,
             exact_sites: 0,
             source_checked: false,
+            source_failure: None,
             rejected_witnesses: vec![],
             sites: vec![],
         };
         let Some(stage) = a.stages.iter().find(|s| s.kind == StageKind::Baseline) else {
+            report.source_failure = Some(source::Failure {
+                pc: None,
+                reason: "Baseline unavailable",
+            });
             return report;
         };
         let Ok(program) =
             evm_bytecode::Program::decode_with_fork(&a.input.runtime_bytecode, a.input.fork)
         else {
+            report.source_failure = Some(source::Failure {
+                pc: None,
+                reason: "runtime decoding failed",
+            });
             return report;
         };
         let mut upper = upper::Checker::new(&stage.ir, &program);
@@ -162,7 +172,8 @@ impl Report {
             .iter()
             .map(|b| (b.id, b))
             .collect::<BTreeMap<_, _>>();
-        report.source_checked = source::check(stage, &program, &blocks, &edges, &mut upper);
+        report.source_failure = source::check(stage, &program, &blocks, &edges, &mut upper).err();
+        report.source_checked = report.source_failure.is_none();
         let mut indices = BTreeMap::new();
         for block in &stage.ir.blocks {
             let Some(op) = block
@@ -497,6 +508,7 @@ mod tests {
         };
         let report = Report::check(&a, true, &[case(1)]);
         assert!(!report.source_checked && !report.exact_complete);
+        assert_eq!(report.source_failure.unwrap().pc, Some(8));
     }
 
     #[test]

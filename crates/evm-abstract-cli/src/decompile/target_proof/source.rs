@@ -5,18 +5,31 @@ use super::upper::Checker;
 use evm_bytecode::Program;
 use evm_decompile::{Block, Edge, EdgeKind, EntityId, ExitKind, Stage, Terminator};
 use std::collections::{BTreeMap, BTreeSet};
+#[derive(serde::Serialize)]
+pub(super) struct Failure {
+    pub pc: Option<usize>,
+    pub reason: &'static str,
+}
 pub(super) fn check(
     stage: &Stage,
     program: &Program,
     blocks: &BTreeMap<EntityId, &Block>,
     edges: &BTreeMap<EntityId, &Edge>,
     upper: &mut Checker<'_>,
-) -> bool {
+) -> Result<(), Failure> {
     if blocks.len() != stage.ir.blocks.len() || edges.len() != stage.ir.edges.len() {
-        return false;
+        return Err(Failure {
+            pc: None,
+            reason: "duplicate block or edge ID",
+        });
     }
     if program.blocks().is_empty() {
-        return blocks.is_empty() && edges.is_empty() && stage.ir.entry.is_none();
+        return (blocks.is_empty() && edges.is_empty() && stage.ir.entry.is_none())
+            .then_some(())
+            .ok_or(Failure {
+                pc: None,
+                reason: "decoded empty input has a nonempty CFG",
+            });
     }
     // The upper bound indexes definitions by word ID. Aliased definitions could
     // otherwise lend one producer's bound to another source instruction.
@@ -28,7 +41,10 @@ pub(super) fn check(
         .and_then(|id| blocks.get(&id))
         .is_some_and(|b| b.parameters.is_empty() && b.source.is_some_and(|s| s.pc == 0))
     {
-        return false;
+        return Err(Failure {
+            pc: Some(0),
+            reason: "entry block does not start at PC zero with an empty stack",
+        });
     }
     let raw_index: BTreeMap<_, _> = program
         .blocks()
@@ -38,23 +54,38 @@ pub(super) fn check(
         .collect();
     for b in &stage.ir.blocks {
         let Some(index) = b.source.and_then(|s| raw_index.get(&s.pc)).copied() else {
-            return false;
+            return Err(Failure {
+                pc: b.source.map(|span| span.pc),
+                reason: "no corresponding decoded block",
+            });
         };
         if !b.parameters.iter().all(|id| words.insert(*id)) {
-            return false;
+            return Err(Failure {
+                pc: b.source.map(|span| span.pc),
+                reason: "stack parameter is defined twice",
+            });
         }
         let raw = &program.blocks()[index];
         let mut stack = b.parameters.clone();
         let mut fault = false;
         for (i, ins) in raw.instructions.iter().enumerate() {
             let Some(op) = b.operations.get(i) else {
-                return false;
+                return Err(Failure {
+                    pc: Some(ins.pc),
+                    reason: "missing instruction",
+                });
             };
             if ins.opcode != op.opcode || !op.source.is_some_and(|s| s.pc == ins.pc) {
-                return false;
+                return Err(Failure {
+                    pc: Some(ins.pc),
+                    reason: "instruction opcode or PC mismatch",
+                });
             }
             if !op.outputs.iter().all(|id| words.insert(*id)) {
-                return false;
+                return Err(Failure {
+                    pc: Some(ins.pc),
+                    reason: "word output is defined twice",
+                });
             }
             let c = op.opcode;
             let (need, drop, add) = match c {
@@ -67,7 +98,10 @@ pub(super) fn check(
             };
             if !ins.is_valid() || stack.len() < need || stack.len() - drop + add > 1024 {
                 if !matches!(b.terminator, Terminator::Trap { .. }) || i + 1 != b.operations.len() {
-                    return false;
+                    return Err(Failure {
+                        pc: Some(ins.pc),
+                        reason: "source stack fault and recovered terminator disagree",
+                    });
                 }
                 fault = true;
                 break;
@@ -76,7 +110,10 @@ pub(super) fn check(
                 0x80..=0x8f => {
                     let id = stack[stack.len() - need];
                     if op.inputs != [id] || !op.outputs.is_empty() {
-                        return false;
+                        return Err(Failure {
+                            pc: Some(ins.pc),
+                            reason: "DUP input disagrees with the source stack",
+                        });
                     }
                     stack.push(id);
                 }
@@ -84,7 +121,10 @@ pub(super) fn check(
                     let top = stack.len() - 1;
                     let other = stack.len() - need;
                     if op.inputs != [stack[top], stack[other]] || !op.outputs.is_empty() {
-                        return false;
+                        return Err(Failure {
+                            pc: Some(ins.pc),
+                            reason: "SWAP inputs disagree with the source stack",
+                        });
                     }
                     stack.swap(top, other);
                 }
@@ -93,7 +133,10 @@ pub(super) fn check(
                         || op.outputs.len() != add
                         || !stack.iter().rev().take(drop).eq(op.inputs.iter())
                     {
-                        return false;
+                        return Err(Failure {
+                            pc: Some(ins.pc),
+                            reason: "stack operands or output count disagree with source instruction",
+                        });
                     }
                     stack.truncate(stack.len() - drop);
                     stack.extend_from_slice(&op.outputs);
@@ -104,25 +147,40 @@ pub(super) fn check(
             continue;
         }
         if b.operations.len() != raw.instructions.len() {
-            return false;
+            return Err(Failure {
+                pc: Some(raw.start_pc),
+                reason: "extra instructions in recovered block",
+            });
         }
         for id in b.terminator.edges() {
             let Some(e) = edges.get(&id) else {
-                return false;
+                return Err(Failure {
+                    pc: Some(raw.start_pc),
+                    reason: "terminator refers to a missing edge",
+                });
             };
             let Some(dst) = blocks.get(&e.to) else {
-                return false;
+                return Err(Failure {
+                    pc: Some(raw.start_pc),
+                    reason: "edge refers to a missing block",
+                });
             };
             if !consumed.insert(id)
                 || e.from != b.id
                 || e.arguments != stack
                 || dst.parameters.len() != stack.len()
             {
-                return false;
+                return Err(Failure {
+                    pc: Some(raw.start_pc),
+                    reason: "edge ownership, successor stack or stack arguments disagree",
+                });
             }
         }
         let Some(last) = b.operations.last() else {
-            return false;
+            return Err(Failure {
+                pc: Some(raw.start_pc),
+                reason: "missing terminator instruction",
+            });
         };
         let next = program.blocks().get(index + 1).map(|b| b.start_pc);
         let edge_to = |id: &EntityId, kind: EdgeKind, pc: Option<usize>| {
@@ -151,7 +209,10 @@ pub(super) fn check(
                 usize::try_from(*value).is_ok_and(|pc| program.jumpdest_blocks().contains_key(&pc))
             })
         {
-            return false;
+            return Err(Failure {
+                pc: last.source.map(|s| s.pc),
+                reason: "declared invalid target is a decoded JUMPDEST",
+            });
         }
         let valid = match (&b.terminator, last.opcode) {
             (Terminator::Jump { target, edges, .. }, 0x56) => {
@@ -216,8 +277,16 @@ pub(super) fn check(
             _ => false,
         };
         if !valid {
-            return false;
+            return Err(Failure {
+                pc: last.source.map(|s| s.pc),
+                reason: "independent check of the terminator, branch condition or physical successor failed",
+            });
         }
     }
-    consumed.len() == edges.len()
+    (consumed.len() == edges.len())
+        .then_some(())
+        .ok_or(Failure {
+            pc: None,
+            reason: "CFG contains an edge absent from every terminator",
+        })
 }
