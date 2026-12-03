@@ -5,8 +5,9 @@ use evm_domain::identity::Symbol;
 fn cell(id: u64, value: U256) -> Cell {
     Cell {
         value: EntityId(id),
-        abstract_value: AbstractValue::constant(value),
+        abstract_value: AbstractValue::constant(value).into(),
         control: None,
+        addresses: None,
         cover: None,
     }
 }
@@ -143,8 +144,10 @@ fn countdown_sum_is_proved_on_each_incoming_state_before_union() {
             value: EntityId(10 + slot as u64),
             abstract_value: AbstractValue::from_numeric(
                 algebra.join_numeric(a.abstract_value.numeric(), b.abstract_value.numeric()),
-            ),
+            )
+            .into(),
             control: None,
+            addresses: None,
             cover: None,
         })
         .collect();

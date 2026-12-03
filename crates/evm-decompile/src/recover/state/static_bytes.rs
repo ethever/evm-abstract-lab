@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 enum Source {
     Code(U256),
     Word { value: U256, offset: u8 },
+    Repeated { value: U256, offset: u8 },
     Zero,
 }
 impl Source {
@@ -23,6 +24,10 @@ impl Source {
                     value: *value,
                     offset,
                 }),
+            Self::Repeated { value, offset } => Self::Repeated {
+                value: *value,
+                offset: ((u64::from(*offset) + distance % 32) % 32) as u8,
+            },
             Self::Zero => Self::Zero,
         }
     }
@@ -33,7 +38,9 @@ impl Source {
                 .and_then(|offset| code.get(offset))
                 .copied()
                 .unwrap_or(0),
-            Self::Word { value, offset } => value.to_be_bytes::<32>()[usize::from(offset)],
+            Self::Word { value, offset } | Self::Repeated { value, offset } => {
+                value.to_be_bytes::<32>()[usize::from(offset)]
+            }
             Self::Zero => 0,
         }
     }
@@ -139,6 +146,101 @@ impl StaticBytes {
 }
 
 impl Memory {
+    /// Copy from the pre-write snapshot. Only complete known fragments or
+    /// pristine zero backing become destination facts; unknown holes stay holes.
+    pub fn copy_from(&mut self, previous: &Self, destination: u64, source: u64, width: u64) {
+        let Some(end) = source.checked_add(width) else {
+            return;
+        };
+        let mut cursor = source;
+        while cursor < end {
+            let fragment = previous
+                .bytes
+                .ranges
+                .range(..=cursor)
+                .next_back()
+                .filter(|(_, fragment)| cursor < fragment.end);
+            let start = destination + (cursor - source);
+            let (stop, sources) = if let Some((&origin, fragment)) = fragment {
+                (
+                    end.min(fragment.end),
+                    Some(
+                        fragment
+                            .sources
+                            .iter()
+                            .map(|source| source.shifted(cursor - origin))
+                            .collect(),
+                    ),
+                )
+            } else {
+                let stop = previous
+                    .bytes
+                    .ranges
+                    .range(cursor..)
+                    .next()
+                    .map_or(end, |(next, _)| end.min(*next));
+                (
+                    stop,
+                    previous
+                        .untouched_range(cursor, stop)
+                        .then(|| vec![Source::Zero]),
+                )
+            };
+            if let Some(sources) = sources {
+                self.bytes.ranges.insert(
+                    start,
+                    Fragment {
+                        end: destination + (stop - source),
+                        sources,
+                    },
+                );
+            }
+            cursor = stop;
+        }
+        for (address, value) in previous.words.iter() {
+            if let super::Address::Exact(start) = address
+                && let Ok(start) = u64::try_from(*start)
+                && start >= source
+                && start
+                    .checked_add(32)
+                    .is_some_and(|word_end| word_end <= end)
+            {
+                self.words.insert(
+                    super::Address::Exact(U256::from(destination + (start - source))),
+                    value.clone(),
+                );
+            }
+        }
+    }
+    pub fn has_code_source(&self, start: u64) -> bool {
+        start.checked_add(32).is_some_and(|end| {
+            self.bytes.ranges.range(..end).any(|(_, fragment)| {
+                start < fragment.end
+                    && fragment
+                        .sources
+                        .iter()
+                        .any(|source| matches!(source, Source::Code(_)))
+            })
+        })
+    }
+    /// A verified counted loop wrote the same full word at every aligned
+    /// position relative to start. Keep one fragment independently of length.
+    pub(in crate::recover) fn fill_words(&mut self, start: u64, end: u64, value: U256) {
+        self.write(
+            Some(super::Address::Exact(U256::from(start))),
+            end - start,
+            None,
+        );
+        self.bytes.ranges.insert(
+            start,
+            Fragment {
+                end,
+                sources: vec![Source::Repeated { value, offset: 0 }],
+            },
+        );
+        let rounded = (U256::from(end) + U256::from(31)) & !U256::from(31);
+        self.active_size = self.active_size.map(|n| n.max(rounded));
+    }
     pub fn has_static_bytes(&self) -> bool {
         !self.bytes.ranges.is_empty()
     }

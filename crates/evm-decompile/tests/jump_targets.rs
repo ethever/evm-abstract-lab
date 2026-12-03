@@ -205,6 +205,87 @@ fn broad_address_and_nearly_unbounded_targets_do_not_expand_to_every_destination
 }
 
 #[test]
+fn caller_permutation_has_exact_target_and_exception_witnesses() {
+    let input = input("33602018565b00");
+    let artifact = analyze(&input);
+    assert_eq!(
+        artifact.completion,
+        Completion::Complete,
+        "{:?}",
+        artifact.diagnostics
+    );
+    let stage = baseline(&artifact);
+    assert_eq!(
+        destinations(stage, &stage.ir.blocks[0].terminator),
+        BTreeSet::from([5])
+    );
+    assert!(matches!(
+        &stage.ir.blocks[0].terminator,
+        Terminator::Jump {
+            unresolved: false,
+            invalid_fallback: true,
+            ..
+        }
+    ));
+    assert!(
+        artifact
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.starts_with("exact_image:")
+                && diagnostic.message.contains("nonempty invalid complement"))
+    );
+    for caller in [0, 37] {
+        let mut host = MemoryHost::new(&input, Vec::new());
+        host.context.insert(0x33, U256::from(caller));
+        let outcome = execute_bytecode(&input, &mut host.clone(), &ExecutionLimits::default())
+            .unwrap()
+            .outcome;
+        assert_eq!(
+            matches!(outcome, ExecutionOutcome::Exit { .. }),
+            caller == 37
+        );
+        equivalent(&input, &artifact, host);
+    }
+}
+
+#[test]
+fn exact_address_image_respects_width_and_supported_inverse_operations() {
+    for (hex, target, caller) in [
+        ("5b33600101565b00", 6, 5),
+        ("33600301565b00", 5, 2),
+        ("33606403565b00", 5, 95),
+        ("3360039003565b00", 6, 9),
+    ] {
+        let input = input(hex);
+        let artifact = analyze(&input);
+        assert_eq!(
+            artifact.completion,
+            Completion::Complete,
+            "{hex}: {:?}",
+            artifact.diagnostics
+        );
+        let stage = baseline(&artifact);
+        assert_eq!(
+            destinations(stage, &stage.ir.blocks[0].terminator),
+            BTreeSet::from([target])
+        );
+        for word in [U256::ZERO, U256::from(caller), U256::MAX >> 96usize] {
+            let mut host = MemoryHost::new(&input, Vec::new());
+            host.context.insert(0x33, word);
+            equivalent(&input, &artifact, host);
+        }
+    }
+    let artifact = analyze(&input("333018565b00"));
+    assert_eq!(artifact.completion, Completion::Partial);
+    assert!(
+        !artifact
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.starts_with("exact_image:"))
+    );
+}
+
+#[test]
 fn wide_target_constraints_still_close_empty_or_selective_intersections() {
     let mut empty = vec![0x34, 0x79];
     empty.extend(

@@ -25,6 +25,7 @@ pub(crate) struct Builder<P: FnMut(Progress)> {
     next_entity: u64,
     published_entities: BTreeMap<EntityId, StageId>,
     pub stopped: bool,
+    pub selector_proposals: Option<BTreeSet<u32>>,
     optional: Option<optional::Allowance>,
 }
 /// Fully paid and verified publication. The owned IR and provenance cannot be
@@ -104,6 +105,7 @@ impl<P: FnMut(Progress)> Builder<P> {
             next_entity: 1,
             published_entities: BTreeMap::new(),
             stopped: false,
+            selector_proposals: None,
             optional: None,
         };
         if let Some(error) = refusal {

@@ -46,7 +46,17 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         args: &[Cell],
         outputs: usize,
     ) -> Option<()> {
-        if !self.owner.pay(
+        let work = if args.is_empty() {
+            state
+                .bounds
+                .ranges
+                .len()
+                .saturating_add(analysis_kernel::cost::key_lookup_work(
+                    state.bounds.inputs.len(),
+                    8,
+                ))
+                .saturating_add(8)
+        } else {
             state
                 .bounds
                 .work_size()
@@ -60,8 +70,9 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                     )
                     .saturating_add(1),
                 )
-                .saturating_mul(8),
-        ) {
+                .saturating_mul(8)
+        };
+        if !self.owner.pay(work) {
             return None;
         }
         let mut singletons = Vec::new();
@@ -93,20 +104,20 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
     }
     pub(in crate::recover) fn reduce_bounds(&mut self, state: &mut State) -> Option<()> {
         let size = state.stack.len();
-        for (range, cell) in state.bounds.ranges.iter_mut().zip(&state.stack) {
+        let bounds: &mut Bounds = &mut state.bounds;
+        for (range, cell) in bounds.ranges.iter_mut().zip(&state.stack) {
             let numeric = Span::of(&cell.abstract_value);
             range.low = range.low.max(numeric.low);
             range.high = range.high.min(numeric.high);
         }
         for _ in 0..size {
-            let induction_work = state.bounds.sums.len().saturating_mul(
+            let induction_work = bounds.sums.len().saturating_mul(
                 evm_bytecode::word::evaluation_work(0x04)
                     .saturating_add(evm_bytecode::word::evaluation_work(0x02))
                     .saturating_add(evm_bytecode::word::evaluation_work(0x03).saturating_mul(2)),
             );
             if !self.owner.pay(
-                state
-                    .bounds
+                bounds
                     .work_size()
                     .saturating_add(size)
                     .saturating_mul(4)
@@ -115,34 +126,34 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                 return None;
             }
             let mut changed = false;
-            for (&(left, right, a), &b) in &state.bounds.pairs {
+            for (&(left, right, a), &b) in &bounds.pairs {
                 let high = a
-                    .checked_mul(state.bounds.ranges[right].high)
+                    .checked_mul(bounds.ranges[right].high)
                     .and_then(|v| v.checked_add(b));
                 if let Some(high) = high {
-                    let old = &mut state.bounds.ranges[left].high;
+                    let old = &mut bounds.ranges[left].high;
                     if high < *old {
                         *old = high;
                         changed = true;
                     }
                 }
             }
-            for (&(left, right, a), &b) in &state.bounds.sums {
+            for (&(left, right, a), &b) in &bounds.sums {
                 if let Some(high) = a
-                    .checked_mul(state.bounds.ranges[right].low)
+                    .checked_mul(bounds.ranges[right].low)
                     .and_then(|other| b.checked_sub(other))
                 {
-                    let old = &mut state.bounds.ranges[left].high;
+                    let old = &mut bounds.ranges[left].high;
                     if high < *old {
                         *old = high;
                         changed = true;
                     }
                 }
                 if let Some(high) = b
-                    .checked_sub(state.bounds.ranges[left].low)
+                    .checked_sub(bounds.ranges[left].low)
                     .and_then(|remaining| remaining.checked_div(a))
                 {
-                    let old = &mut state.bounds.ranges[right].high;
+                    let old = &mut bounds.ranges[right].high;
                     if high < *old {
                         *old = high;
                         changed = true;
@@ -153,7 +164,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                 break;
             }
         }
-        for (range, cell) in state.bounds.ranges.iter().zip(&mut state.stack) {
+        for (range, cell) in bounds.ranges.iter().zip(&mut state.stack) {
             if range.low > range.high {
                 continue;
             }
@@ -216,6 +227,14 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                 .bounds
                 .work_size()
                 .saturating_add(state.stack.len())
+                .saturating_mul(
+                    state
+                        .bounds
+                        .boolean_ops
+                        .len()
+                        .saturating_mul(4)
+                        .saturating_add(1),
+                )
                 .saturating_mul(8),
         ) {
             return None;
@@ -351,7 +370,8 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             &singletons,
             widen,
             discover,
-        );
+        )
+        .into();
         self.reduce_bounds(joined)
     }
 }

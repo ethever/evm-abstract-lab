@@ -6,7 +6,7 @@ use evm_decompile::{
     decompile_with_cancel, decompile_with_progress, execute_bytecode, execute_ir,
     execute_structured, render_text,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "semantics/recovery_edges.rs"]
 mod recovery_edges;
@@ -879,7 +879,7 @@ fn unresolved_reentry_does_not_certify_conditional_facts_or_fold_them() {
     );
 }
 
-fn widening_jump_fixture(dynamic_memory: bool) -> (Input, usize) {
+fn widening_jump_fixture(dynamic_memory: bool) -> (Input, usize, usize) {
     // FIFO reaches source->known before a longer path contributes an unknown
     // target and changed carried values. The concrete unknown target is known.
     let mut a = Asm::default();
@@ -934,7 +934,8 @@ fn widening_jump_fixture(dynamic_memory: bool) -> (Input, usize) {
         .op(0x55)
         .op(0x00);
     let known_pc = a.labels["known"];
-    (a.finish(), known_pc)
+    let true_pc = a.labels["true"];
+    (a.finish(), known_pc, true_pc)
 }
 
 #[test]
@@ -942,7 +943,7 @@ fn widening_jump_repropagates_stack_and_memory_to_retained_targets() {
     // Preserve both a finite joined cell and a genuinely unknown late write.
     // Neither may leave the early path's zero fact cached at the known target.
     for dynamic_memory in [false, true] {
-        let (input, known_pc) = widening_jump_fixture(dynamic_memory);
+        let (input, known_pc, true_pc) = widening_jump_fixture(dynamic_memory);
         for strategy in [Strategy::Dispatcher, Strategy::CodeDuplication] {
             let artifact = decompile(
                 &input,
@@ -964,33 +965,70 @@ fn widening_jump_repropagates_stack_and_memory_to_retained_targets() {
                     .any(|d| d.code == evm_decompile::DiagnosticCode::Validation)
             );
             let base = baseline(&artifact);
-            let known = base
+            let knowns: Vec<_> = base
                 .ir
                 .blocks
                 .iter()
-                .find(|b| b.source.is_some_and(|s| s.pc == known_pc))
-                .unwrap();
-            let carrier = base.ir.value(known.parameters[0]).unwrap();
-            assert_eq!(
-                carrier.fact,
-                ValueFact::Constants(vec![U256::ZERO, U256::from(1)])
-            );
-            let load = known
-                .operations
-                .iter()
-                .find(|op| op.opcode == 0x51)
-                .unwrap();
-            assert_eq!(
-                base.ir.value(load.outputs[0]).unwrap().fact,
-                if dynamic_memory {
+                .filter(|block| block.source.is_some_and(|source| source.pc == known_pc))
+                .collect();
+            assert!(!knowns.is_empty());
+            let mut carriers = BTreeSet::new();
+            let mut branches = BTreeSet::new();
+            let mut load_contexts = BTreeMap::new();
+            let mut late_unknown = false;
+            for known in &knowns {
+                let carrier = &base.ir.value(known.parameters[0]).unwrap().fact;
+                let ValueFact::Constants(values) = carrier else {
+                    panic!("nonfinite carrier at {:?}: {carrier:?}", known.id)
+                };
+                assert!(!values.is_empty());
+                assert!(
+                    values
+                        .iter()
+                        .all(|value| *value == U256::ZERO || *value == U256::ONE)
+                );
+                carriers.extend(values.iter().copied());
+                let load = known
+                    .operations
+                    .iter()
+                    .find(|op| op.opcode == 0x51)
+                    .unwrap();
+                let fact = &base.ir.value(load.outputs[0]).unwrap().fact;
+                let has_late = values.contains(&U256::ONE);
+                let expected_load = if dynamic_memory && has_late {
                     ValueFact::Unknown
                 } else {
-                    ValueFact::Constants(vec![U256::ZERO, U256::from(1)])
+                    carrier.clone()
+                };
+                assert_eq!(*fact, expected_load, "memory at context {:?}", known.id);
+                late_unknown |= dynamic_memory && has_late && *fact == ValueFact::Unknown;
+                load_contexts.insert(load.id, (known.id, values.clone()));
+                let mut expected = BTreeSet::new();
+                if values.contains(&U256::ZERO) {
+                    expected.insert(known.source.unwrap().end_pc);
                 }
+                if has_late {
+                    expected.insert(true_pc);
+                }
+                let actual: BTreeSet<_> = known
+                    .terminator
+                    .edges()
+                    .iter()
+                    .map(|id| {
+                        let edge = base.ir.edges.iter().find(|edge| edge.id == *id).unwrap();
+                        base.ir.block(edge.to).unwrap().source.unwrap().pc
+                    })
+                    .collect();
+                assert_eq!(actual, expected, "branch at context {:?}", known.id);
+                branches.extend(actual);
+            }
+            assert_eq!(carriers, BTreeSet::from([U256::ZERO, U256::ONE]));
+            assert_eq!(
+                branches,
+                BTreeSet::from([knowns[0].source.unwrap().end_pc, true_pc])
             );
-            assert!(
-                matches!(&known.terminator, Terminator::Branch { then_edges, else_edge: Some(_), .. } if !then_edges.is_empty())
-            );
+            assert_eq!(late_unknown, dynamic_memory);
+            let mut exercised = BTreeSet::new();
             for (selector, memory_value) in [(0, 0), (0, 1), (0, 37), (1, 37)] {
                 let mut data = calldata(selector);
                 data.extend(U256::from(known_pc).to_be_bytes::<32>());
@@ -1007,6 +1045,30 @@ fn widening_jump_repropagates_stack_and_memory_to_retained_targets() {
                     let mut graph_host = host.clone();
                     let graph =
                         execute_ir(stage, &mut graph_host, &ExecutionLimits::default()).unwrap();
+                    if stage.kind == StageKind::Baseline {
+                        let visits: Vec<_> = graph
+                            .trace
+                            .iter()
+                            .filter_map(|step| {
+                                step.operation.and_then(|id| {
+                                    load_contexts.get(&id).map(|context| (step, context))
+                                })
+                            })
+                            .collect();
+                        assert_eq!(visits.len(), 1);
+                        let (step, (context, values)) = visits[0];
+                        let expected_carrier = U256::from(u64::from(selector == 0));
+                        assert!(values.contains(&expected_carrier));
+                        let expected_memory = if selector != 0 {
+                            0
+                        } else if dynamic_memory {
+                            memory_value
+                        } else {
+                            1
+                        };
+                        assert_eq!(step.outputs, vec![U256::from(expected_memory)]);
+                        exercised.insert(*context);
+                    }
                     assert_eq!(raw.outcome, graph.outcome);
                     assert_eq!(raw.observations(), graph.observations());
                     assert_eq!(raw_host, graph_host);
@@ -1024,6 +1086,7 @@ fn widening_jump_repropagates_stack_and_memory_to_retained_targets() {
                     }
                 }
             }
+            assert_eq!(exercised, knowns.iter().map(|known| known.id).collect());
         }
     }
 }

@@ -12,6 +12,9 @@ use evm_bytecode::Program;
 use evm_domain::NumericValue;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod images;
+mod refine;
+
 #[derive(Clone, Default)]
 pub(super) struct TargetCandidates {
     pub(super) legal: BTreeSet<usize>,

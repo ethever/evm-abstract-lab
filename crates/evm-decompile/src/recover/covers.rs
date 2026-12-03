@@ -14,10 +14,15 @@ pub(super) type Cover = Arc<[U256]>;
 pub(super) struct Observation {
     pub(super) value: AbstractValue,
     pub(super) cover: Option<Cover>,
+    pub(super) code_cover: Option<Cover>,
 }
 impl Observation {
     pub(super) fn numeric(value: AbstractValue) -> Self {
-        Self { value, cover: None }
+        Self {
+            value,
+            cover: None,
+            code_cover: None,
+        }
     }
 }
 

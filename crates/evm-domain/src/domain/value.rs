@@ -293,10 +293,14 @@ impl<N: WordElement> EvmValue<N> {
     }
     /// Attach a caller-scoped temporary definition identity.
     pub fn with_identity(mut self, scope: u64, definition: u32) -> Self {
+        self.set_runtime_identity(scope, definition);
+        self
+    }
+    /// Set a temporary execution identity without cloning the numeric payload.
+    pub fn set_runtime_identity(&mut self, scope: u64, definition: u32) {
         self.identity = self
             .identity
             .with_runtime(RuntimeIdentity::new(scope, definition));
-        self
     }
     /// Remove temporary definition identity while preserving immutable input identity.
     pub fn forget_identity(&mut self) {

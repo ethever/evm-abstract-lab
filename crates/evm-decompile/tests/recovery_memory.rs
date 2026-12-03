@@ -520,6 +520,84 @@ fn countdown_array_writes_preserve_disjoint_free_pointer_and_real_aliases_invali
     }
 }
 
+fn conditional_word_store(a: &mut Asm, base: u64, stride: u64) {
+    a.number(base).number(64).op(0x52);
+    a.number(7)
+        .number(0)
+        .op(0x35)
+        .number(1)
+        .op(0x16)
+        .number(stride)
+        .op(0x02)
+        .number(64)
+        .op(0x51)
+        .op(0x01)
+        .op(0x52);
+}
+
+#[test]
+fn conditional_word_stores_preserve_disjoint_unaligned_byte_fragments() {
+    let initial: [u8; 32] = std::array::from_fn(|index| u8::try_from(index + 1).unwrap());
+    let mut expected = [0; 32];
+    expected[..28].copy_from_slice(&initial[4..]);
+    expected[3] = 255;
+    for (base, stride, disjoint) in [(128, 64, true), (8, 56, false)] {
+        let mut a = Asm::default();
+        a.word(U256::from_be_bytes(initial))
+            .number(0)
+            .op(0x52)
+            .number(255)
+            .number(7)
+            .op(0x53);
+        conditional_word_store(&mut a, base, stride);
+        a.number(4).op(0x51).number(0).op(0x55).op(0x00);
+        let input = a.finish();
+        let artifact = analyzed(&input);
+        let old = ValueFact::Constants(vec![U256::from_be_bytes(expected)]);
+        if disjoint {
+            assert_eq!(facts(&artifact, 0x51).last().copied(), Some(&old));
+        } else {
+            assert_ne!(facts(&artifact, 0x51).last().copied(), Some(&old));
+        }
+        for choice in [0_u64, 1] {
+            oracle(
+                &input,
+                &artifact,
+                U256::from(choice).to_be_bytes::<32>().to_vec(),
+            );
+        }
+    }
+}
+
+#[test]
+fn conditional_word_stores_join_pristine_zeros_and_forget_partial_overlaps() {
+    for (partial_overlap, initialized) in [(false, false), (false, true), (true, true)] {
+        let mut a = Asm::default();
+        if initialized {
+            a.word(U256::MAX).number(128).op(0x52);
+        }
+        conditional_word_store(&mut a, 128, if partial_overlap { 16 } else { 32 });
+        a.number(128).op(0x51).number(0).op(0x55).op(0x00);
+        let input = a.finish();
+        let artifact = analyzed(&input);
+        let expected = if partial_overlap {
+            ValueFact::Unknown
+        } else if initialized {
+            ValueFact::Constants(vec![U256::from(7), U256::MAX])
+        } else {
+            ValueFact::Constants(vec![U256::ZERO, U256::from(7)])
+        };
+        assert_eq!(facts(&artifact, 0x51).last().copied(), Some(&expected));
+        for choice in [0_u64, 1] {
+            oracle(
+                &input,
+                &artifact,
+                U256::from(choice).to_be_bytes::<32>().to_vec(),
+            );
+        }
+    }
+}
+
 #[test]
 fn captured_countdown_loop_keeps_the_next_free_pointer_in_both_call_contexts() {
     let input = parse_input(include_str!("fixtures/recovery/array-fill-708d9165.hex"));
@@ -560,4 +638,82 @@ fn captured_countdown_loop_keeps_the_next_free_pointer_in_both_call_contexts() {
             >= 2,
         "{loads:?}"
     );
+}
+
+#[test]
+fn mcopy_keeps_known_continuations_and_reads_the_pre_write_snapshot() {
+    for (source, destination) in [(0, 64), (0, 16), (32, 16)] {
+        let mut a = Asm::default();
+        a.target("done")
+            .number(source)
+            .op(0x52)
+            .number(32)
+            .number(source)
+            .number(destination)
+            .op(0x5e)
+            .number(destination)
+            .op(0x51)
+            .op(0x56)
+            .dest("done")
+            .op(0x00);
+        let input = a.finish();
+        let artifact = analyzed(&input);
+        assert_eq!(
+            artifact.completion,
+            Completion::Complete,
+            "{:?}",
+            artifact.diagnostics
+        );
+        oracle(&input, &artifact, vec![]);
+    }
+}
+
+#[test]
+fn mcopy_unaligned_bytes_and_unknown_sources_keep_their_distinct_precision() {
+    let word = U256::from_be_bytes::<32>(std::array::from_fn(|index| {
+        u8::try_from(index + 1).unwrap()
+    }));
+    for (source, destination, width) in [(1, 64, 31), (0, 1, 32), (16, 0, 48)] {
+        let mut a = Asm::default();
+        a.word(word)
+            .number(0)
+            .op(0x52)
+            .number(width)
+            .number(source)
+            .number(destination)
+            .op(0x5e)
+            .number(destination)
+            .op(0x51)
+            .number(0)
+            .op(0x55)
+            .op(0x00);
+        let input = a.finish();
+        let artifact = analyzed(&input);
+        assert!(facts(&artifact, 0x51).last().unwrap().singleton().is_some());
+        oracle(&input, &artifact, vec![]);
+    }
+    let mut a = Asm::default();
+    a.word(word)
+        .number(0)
+        .op(0x52)
+        .number(32)
+        .number(0)
+        .op(0x35)
+        .number(64)
+        .op(0x5e)
+        .number(64)
+        .op(0x51)
+        .number(0)
+        .op(0x55)
+        .op(0x00);
+    let input = a.finish();
+    let artifact = analyzed(&input);
+    assert_eq!(*facts(&artifact, 0x51)[0], ValueFact::Unknown);
+    for source in [0, 1, 64] {
+        oracle(
+            &input,
+            &artifact,
+            U256::from(source).to_be_bytes::<32>().to_vec(),
+        );
+    }
 }

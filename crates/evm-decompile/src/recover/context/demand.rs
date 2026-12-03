@@ -25,20 +25,25 @@ struct Flow {
     open: bool,
     return_slot: Option<U256>,
     overwritten: BTreeSet<U256>,
+    computed_controls: Vec<Option<usize>>,
 }
 
 impl Flow {
-    fn of(block: &BasicBlock, program: &Program) -> Self {
+    fn of(
+        block: &BasicBlock,
+        program: &Program,
+        owner: &mut Builder<impl FnMut(Progress)>,
+    ) -> Option<Self> {
         let mut flow = Self::default();
         let mut stack = Vec::new();
         let next = (block.id + 1 < program.blocks().len()).then_some(block.id + 1);
-        for op in &block.instructions {
+        for (position, op) in block.instructions.iter().enumerate() {
             if stack.len() > STACK_LIMIT {
-                return flow;
+                return Some(flow);
             }
             let code = op.opcode;
             if !op.is_valid() || matches!(code, 0x00 | 0xf3 | 0xfd | 0xff) {
-                return flow;
+                return Some(flow);
             }
             if (0x80..=0x8f).contains(&code) {
                 let depth = usize::from(code - 0x7f);
@@ -78,7 +83,7 @@ impl Flow {
                 if code == 0x57 {
                     flow.successors[1] = next;
                 }
-                return flow;
+                return Some(flow);
             }
             if code == 0x52
                 && let Word::Literal(slot) = first
@@ -87,17 +92,68 @@ impl Flow {
             }
             let word = match (code, first) {
                 (0x5f..=0x7f, _) => Word::Literal(op.immediate.unwrap_or(U256::ZERO)),
+                (0x58, _) => Word::Literal(U256::from(op.pc)),
+                (0x38, _) => Word::Literal(U256::from(program.byte_len())),
                 (0x51, Word::Literal(slot)) if !flow.overwritten.contains(&slot) => {
                     Word::Memory(slot)
                 }
-                _ => Word::Unknown,
+                _ => {
+                    let operands = evm_bytecode::word::arity(code).and_then(|arity| {
+                        if stack.len() < arity {
+                            return None;
+                        }
+                        stack
+                            .iter()
+                            .rev()
+                            .take(arity)
+                            .map(|word| match word {
+                                Word::Literal(word) => Some(*word),
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    });
+                    if let Some(operands) = operands {
+                        if !owner.pay(
+                            evm_bytecode::word::evaluation_work(code)
+                                .saturating_add(operands.len().saturating_mul(8)),
+                        ) {
+                            return None;
+                        }
+                        Word::Literal(
+                            evm_bytecode::word::evaluate(code, &operands)
+                                .expect("validated pure opcode and arity"),
+                        )
+                    } else {
+                        Word::Unknown
+                    }
+                }
             };
+            if !(0x5f..=0x7f).contains(&code)
+                && let Word::Literal(word) = word
+            {
+                if !owner.pay(cost::key_lookup_work(program.jumpdest_blocks().len(), 1)) {
+                    return None;
+                }
+                if let Some(pc) = usize::try_from(word)
+                    .ok()
+                    .filter(|pc| program.jumpdest_blocks().contains_key(pc))
+                {
+                    if flow.computed_controls.is_empty() {
+                        if !owner.pay(block.instructions.len()) {
+                            return None;
+                        }
+                        flow.computed_controls
+                            .resize(block.instructions.len(), None);
+                    }
+                    flow.computed_controls[position] = Some(pc);
+                }
+            }
             let (inputs, outputs) = op.stack_io();
             stack.truncate(stack.len().saturating_sub(inputs));
             stack.extend(std::iter::repeat_n(word, outputs));
         }
         flow.successors[0] = next;
-        flow
+        Some(flow)
     }
 }
 
@@ -106,7 +162,11 @@ impl Flow {
 /// when the numeric result later dies. Holes inside the prefix remain tagged.
 fn entry_depth(block: &BasicBlock, mut live: usize, mut discarded: impl FnMut(usize)) -> usize {
     for (position, op) in block.instructions.iter().enumerate().rev() {
-        if live == 0 && (0x5f..=0x7f).contains(&op.opcode) {
+        if live == 0
+            && ((0x5f..=0x7f).contains(&op.opcode)
+                || matches!(op.opcode, 0x38 | 0x58)
+                || evm_bytecode::word::arity(op.opcode).is_some())
+        {
             discarded(position);
         }
         live = match op.opcode {
@@ -127,6 +187,8 @@ fn entry_depth(block: &BasicBlock, mut live: usize, mut discarded: impl FnMut(us
 pub(in crate::recover) struct ContextDemand {
     slots: BTreeSet<U256>,
     discarded_pushes: Vec<bool>,
+    computed_controls: Vec<Option<usize>>,
+    stop_suffix: bool,
 }
 
 impl ContextDemand {
@@ -146,6 +208,8 @@ impl ContextDemand {
             .map(|_| Self {
                 slots: BTreeSet::new(),
                 discarded_pushes: Vec::new(),
+                computed_controls: Vec::new(),
+                stop_suffix: false,
             })
             .collect();
         for b in blocks {
@@ -156,7 +220,7 @@ impl ContextDemand {
             ) {
                 return None;
             }
-            let flow = Flow::of(b, program);
+            let flow = Flow::of(b, program, owner)?;
             for target in flow.successors.iter().flatten() {
                 predecessors[*target].push(b.id);
             }
@@ -237,7 +301,36 @@ impl ContextDemand {
                 discarded[position] = true;
             });
         }
+        // A decoded fallthrough chain has one sequential continuation. Prove
+        // its STOP boundary backward; an actual JUMP/JUMPI or memory terminal
+        // keeps the dispatch phase live, even if a numeric fact could fold it.
+        let mut next_stops = false;
+        for block in blocks.iter().rev() {
+            if !owner.pay(block.instructions.len().saturating_add(1)) {
+                return None;
+            }
+            let boundary = block.instructions.iter().find(|op| {
+                !op.is_valid() || matches!(op.opcode, 0x00 | 0x56 | 0x57 | 0xf3 | 0xfd | 0xff)
+            });
+            let stops = boundary.map_or(next_stops, |op| op.is_valid() && op.opcode == 0x00);
+            demands[block.id].stop_suffix = stops;
+            next_stops = stops;
+        }
+        for (demand, flow) in demands.iter_mut().zip(flows) {
+            demand.computed_controls = flow.computed_controls;
+        }
         Some(demands)
+    }
+    /// Every decoded continuation reaches STOP through fallthroughs, with no
+    /// local jump or memory terminal. Opcode exceptions may halt earlier.
+    pub(in crate::recover) fn is_stop_suffix(&self) -> bool {
+        self.stop_suffix
+    }
+
+    /// Only constants derived within this decoded block qualify. Exact values
+    /// reached by a particular loop iteration never acquire a changing tag.
+    pub(in crate::recover) fn computed_control(&self, position: usize) -> Option<usize> {
+        self.computed_controls.get(position).copied().flatten()
     }
 
     pub(in crate::recover) fn keeps_literal(&self, position: usize) -> bool {
@@ -277,5 +370,46 @@ impl ContextDemand {
             }
         }
         Some(returns)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cancellation, Config, Fork, Input};
+
+    fn stop_suffixes(bytes: &[u8]) -> Vec<bool> {
+        let input = Input::new(bytes.to_vec(), Fork::Osaka);
+        let program = Program::decode_with_fork(bytes, input.fork).unwrap();
+        let mut owner = Builder::new(&input, &Config::default(), &Cancellation::default(), |_| {});
+        ContextDemand::compute(&program, &mut owner)
+            .unwrap()
+            .iter()
+            .map(ContextDemand::is_stop_suffix)
+            .collect()
+    }
+
+    #[test]
+    fn stop_suffix_proof_tracks_fallthroughs_and_ignores_push_data() {
+        assert_eq!(stop_suffixes(&[0x5b, 0x5b, 0x00]), [true, true]);
+        assert_eq!(
+            stop_suffixes(&[0x5b, 0x60, 0x56, 0x50, 0x5b, 0x00]),
+            [true, true]
+        );
+    }
+
+    #[test]
+    fn stop_suffix_proof_keeps_every_future_jump_and_memory_terminal_live() {
+        for code in [
+            vec![0x5b, 0x5b, 0x5f, 0x60, 0, 0x57, 0x00],
+            vec![0x5b, 0x60, 0, 0x56, 0x00],
+            vec![0x5b, 0x5f, 0x5f, 0xf3],
+            vec![0x5b, 0x5f, 0x5f, 0xfd],
+            vec![0x5b, 0x5f, 0xff],
+            vec![0x5b, 0xfe],
+            vec![0x5b],
+        ] {
+            assert!(!stop_suffixes(&code)[0], "{code:02x?}");
+        }
     }
 }

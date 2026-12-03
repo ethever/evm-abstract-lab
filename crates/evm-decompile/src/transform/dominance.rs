@@ -1,5 +1,5 @@
 //! Complete dominator sets with indexed, successor-driven fixed-point updates.
-use super::*;
+use super::{BTreeMap, BTreeSet, Builder, EntityId, Ir, Progress};
 use std::collections::VecDeque;
 
 #[derive(Default)]

@@ -126,7 +126,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
     }
     /// Shared helpers charge this run's root ledger directly. Its refusal bit
     /// must be surfaced even when a subsequent zero-sized charge would fit.
-    fn shared_complete(&mut self) -> bool {
+    pub(super) fn shared_complete(&mut self) -> bool {
         if !self.owner.pay(0) {
             return false;
         }
@@ -192,11 +192,20 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         true
     }
     fn refine_state(&mut self, state: &mut State) -> bool {
+        if state.relations.is_empty() {
+            return true;
+        }
+        for cell in state.stack.iter_mut() {
+            if cell.abstract_value.expression().is_some()
+                && !self.refine_value(&mut cell.abstract_value, &state.relations)
+            {
+                return false;
+            }
+        }
         for value in state
-            .stack
-            .iter_mut()
-            .map(|cell| &mut cell.abstract_value)
-            .chain(state.memory.words.values_mut())
+            .memory
+            .words
+            .values_mut()
             .chain(state.storage.slots.values_mut())
             .chain(state.transient.slots.values_mut())
         {
@@ -318,6 +327,12 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                 if !self.owner.pay(factories) {
                     return None;
                 }
+                if code == 0x51
+                    && let Some(pointer) = &args[0].addresses
+                    && let Some(value) = self.read_relative(pointer, state)?
+                {
+                    return Some(value);
+                }
                 let address = Address::of(&args[0].abstract_value);
                 match code {
                     0x51 => {
@@ -336,7 +351,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             _ if evm_bytecode::word::arity(code).is_some() => {
                 let values: Vec<_> = args
                     .iter()
-                    .map(|cell| cell.abstract_value.clone())
+                    .map(|cell| cell.abstract_value.owned())
                     .collect();
                 if !self.owner.pay(self.algebra.operation_work(code, &values)) {
                     return None;
@@ -392,6 +407,26 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                 // observations (GAS/MSIZE/return data/storage/calls) get no term.
                 match symbol {
                     Some(symbol) => value.with_symbol(symbol, Some(0)),
+                    None if code == 0x35 && args[0].abstract_value.expression().is_some() => {
+                        // CALLDATALOAD at an immutable symbolic offset is the
+                        // same zero-padded read each time in this EVM frame.
+                        let at = args[0].abstract_value.expression().expect("checked offset");
+                        if !self.owner.pay(
+                            at.work_size()
+                                .saturating_add(self.calldata.nodes())
+                                .saturating_mul(48),
+                        ) {
+                            return None;
+                        }
+                        match evm_domain::symbolic::ExprId::word_read(
+                            self.calldata.clone(),
+                            at.clone(),
+                            self.algebra.spec().relations().expressions(),
+                        ) {
+                            Ok(term) => value.with_expression(term),
+                            Err(_) => value,
+                        }
+                    }
                     None => value,
                 }
             }
@@ -410,9 +445,31 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         address: Option<Address>,
         factories: usize,
     ) -> Option<Observation> {
+        // A proved numeric singleton does not replace the address's immutable
+        // identity. A prior symbolic store can hold a stronger observation
+        // than the weak concrete-key join for the same refined address.
+        if matches!(address, Some(Address::Exact(_)))
+            && let Some(expression) = offset.expression().filter(|expression| {
+                !matches!(
+                    expression.kind(),
+                    evm_domain::symbolic::ExprKind::Constant(_)
+                )
+            })
+        {
+            if !self.owner.pay(analysis_kernel::cost::key_lookup_work(
+                state.memory.words.len(),
+                expression.work_size(),
+            )) {
+                return None;
+            }
+            let symbolic = Address::expression(expression.clone());
+            if state.memory.words.contains_key(&symbolic) {
+                return self.memory_observation(state, Some(&symbolic));
+            }
+        }
         let forwarding = match address.as_ref() {
             Some(Address::Exact(_)) => true,
-            Some(address @ Address::Expression(_)) => {
+            Some(address @ Address::Expression(..)) => {
                 // This probe is additional to the read already reserved by
                 // instruction_work, including comparison of its symbolic key.
                 if !self.owner.pay(analysis_kernel::cost::key_lookup_work(
@@ -471,6 +528,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         }
         let mut result = None;
         let mut result_cover = None;
+        let mut from_code = false;
         for candidate in candidates {
             if !self.owner.pay(0) {
                 return None;
@@ -478,7 +536,9 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             let Observation {
                 value: observed,
                 cover: observed_cover,
+                code_cover,
             } = self.memory_observation(state, Some(&Address::Exact(candidate)))?;
+            from_code |= code_cover.is_some();
             result = Some(match result {
                 Some(previous) => {
                     let joined = self.join_value(&previous, &observed, false)?;
@@ -501,9 +561,19 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         if !self.owner.pay(0) {
             return None;
         }
+        let code_cover = if from_code && let Some(value) = &result {
+            self.complete_cover(value, result_cover.as_ref())?
+                .filter(|cover| {
+                    cover.len() <= self.algebra.spec().fact_limit()
+                        && cover.len() <= self.program.byte_len()
+                })
+        } else {
+            None
+        };
         result.map(|value| Observation {
             value,
             cover: result_cover,
+            code_cover,
         })
     }
 
@@ -519,7 +589,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         }
         let Some(start) = address.and_then(|address| match address {
             Address::Exact(offset) => u64::try_from(*offset).ok(),
-            Address::Expression(_) => None,
+            Address::Expression(..) => None,
         }) else {
             return Some(Observation::numeric(state.memory.read(address)));
         };
@@ -552,7 +622,23 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             });
         }
         let value = joined.unwrap_or_else(|| state.memory.read(address));
+        let code_cover = if !variants.is_empty()
+            && variants.len() <= self.algebra.spec().fact_limit()
+            && variants.len() <= self.program.byte_len()
+            && state.memory.has_code_source(start)
+        {
+            if !self.owner.pay(variants.len().saturating_mul(4)) {
+                return None;
+            }
+            Some(variants.clone().into())
+        } else {
+            None
+        };
         let cover = (value.constants().is_none() && !variants.is_empty()).then(|| variants.into());
-        Some(Observation { value, cover })
+        Some(Observation {
+            value,
+            cover,
+            code_cover,
+        })
     }
 }

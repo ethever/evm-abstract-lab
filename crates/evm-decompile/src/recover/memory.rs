@@ -3,6 +3,7 @@
 //! is a weak update, not a sequence of strong writes to every possible address.
 use super::{
     Recovery,
+    code_choices::CodeViews,
     covers::Cover,
     state::{AbstractValue, Address, Cell, Memory},
 };
@@ -10,6 +11,49 @@ use crate::{Progress, U256};
 use analysis_kernel::cost;
 
 impl<P: FnMut(Progress)> Recovery<'_, P> {
+    pub(super) fn copy_memory(
+        &mut self,
+        memory: &mut Memory,
+        destination: &Cell,
+        source: &AbstractValue,
+        width: Option<u64>,
+    ) -> Option<()> {
+        if width == Some(0) {
+            return self.owner.pay(0).then_some(());
+        }
+        if !self.owner.pay(
+            destination
+                .abstract_value
+                .singleton_work()
+                .saturating_add(source.singleton_work()),
+        ) {
+            return None;
+        }
+        let exact = destination
+            .abstract_value
+            .singleton()
+            .and_then(|word| u64::try_from(word).ok())
+            .zip(source.singleton().and_then(|word| u64::try_from(word).ok()))
+            .zip(width)
+            .filter(|((destination, source), width)| {
+                destination.checked_add(*width).is_some() && source.checked_add(*width).is_some()
+            });
+        let Some(((destination_word, source_word), width)) = exact else {
+            return self.write_memory(memory, destination, width, None);
+        };
+        if !self.owner.pay(
+            memory
+                .read_work()
+                .saturating_add(memory.write_work())
+                .saturating_mul(4),
+        ) {
+            return None;
+        }
+        let previous = memory.clone();
+        self.write_memory(memory, destination, Some(width), None)?;
+        memory.copy_from(&previous, destination_word, source_word, width);
+        self.owner.pay(0).then_some(())
+    }
     /// Enumerate a bounded observation region, collapsing the proved all-zero
     /// tail to one representative. Open word domains retain the normal unknown
     /// path instead of initiating a whole-code or whole-memory search.
@@ -111,9 +155,10 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
     pub(super) fn copy_code_memory(
         &mut self,
         memory: &mut Memory,
-        offset: &AbstractValue,
+        offset: &Cell,
         source: &AbstractValue,
         source_cover: Option<&Cover>,
+        views: Option<CodeViews>,
         width: Option<u64>,
     ) -> Option<()> {
         self.write_memory(memory, offset, width, None)?;
@@ -123,11 +168,12 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         if !self.owner.pay(
             source
                 .singleton_work()
-                .saturating_add(offset.singleton_work()),
+                .saturating_add(offset.abstract_value.singleton_work()),
         ) {
             return None;
         }
         let Some((offset, width)) = offset
+            .abstract_value
             .singleton()
             .and_then(|offset| u64::try_from(offset).ok())
             .zip(width)
@@ -135,7 +181,9 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         else {
             return Some(());
         };
-        let sources = if let Some(sources) = source_cover {
+        let sources = if let Some(views) = views {
+            views.offsets
+        } else if let Some(sources) = source_cover {
             if !self.owner.pay(
                 sources
                     .len()
@@ -174,14 +222,16 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
     pub(super) fn write_memory(
         &mut self,
         memory: &mut Memory,
-        offset: &AbstractValue,
+        offset: &Cell,
         width: Option<u64>,
         value: Option<&AbstractValue>,
     ) -> Option<()> {
         if width == Some(0) {
             return self.owner.pay(0).then_some(());
         }
-        let address = Address::of(offset);
+        let relative = offset.addresses.as_deref();
+        let offset = &*offset.abstract_value;
+        let address = Address::of(offset).or_else(|| relative.and_then(|p| p.single_key()));
         if let (Some(Address::Exact(_)), Some(width)) = (&address, width) {
             memory.write(address, width, value.cloned());
             return self.owner.pay(0).then_some(());
@@ -190,12 +240,11 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             if !self.owner.pay(memory.write_work()) {
                 return None;
             }
-            memory.write_envelope(
-                address,
-                offset.interval().unsigned_bounds(),
-                width,
-                value.cloned(),
-            );
+            let numeric = offset.interval().unsigned_bounds();
+            let span = relative
+                .and_then(|p| p.absolute_range())
+                .map_or(numeric, |(lo, hi)| (lo.max(numeric.0), hi.min(numeric.1)));
+            memory.write_relative_envelope(address, span, width, value.cloned(), relative);
             return self.owner.pay(0).then_some(());
         };
         let count = candidates.len();
@@ -246,7 +295,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         // Even when its numeric cover has several addresses, a trusted symbolic
         // store is exactly known to a later load of that same immutable address.
         if width == Some(32)
-            && let (Some(address @ Address::Expression(_)), Some(value)) = (address, value)
+            && let (Some(address @ Address::Expression(..)), Some(value)) = (address, value)
         {
             if !self.owner.pay(
                 cost::key_insert_work(joined.words.len(), offset.work_size(), 0)
@@ -254,7 +303,11 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             ) {
                 return None;
             }
-            joined.words.insert(address, value.clone());
+            joined.remember_word(
+                address,
+                offset.numeric().interval().unsigned_bounds(),
+                value.clone(),
+            );
         }
         if !self.owner.pay(0) {
             return None;

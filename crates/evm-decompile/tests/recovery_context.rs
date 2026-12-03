@@ -1,8 +1,14 @@
 //! Regressions for frame-local facts and demand for internal continuations.
 use evm_bytecode::Program;
 use evm_decompile::{
-    Artifact, Config, Fork, Input, Stage, StageKind, U256, ValidationStatus, ValueFact, decompile,
+    Artifact, Completion, Config, ExecutionLimits, Fork, Input, MemoryHost, Stage, StageKind, U256,
+    ValidationStatus, ValueFact, decompile, execute_bytecode, execute_ir, execute_structured,
 };
+
+#[path = "lifted/error_payloads/fixtures/asm.rs"]
+#[allow(dead_code)]
+mod assembly;
+use assembly::Asm;
 
 fn analyze(hex: &str) -> Artifact {
     let program = Program::from_hex_with_fork(hex, Fork::Osaka).unwrap();
@@ -147,5 +153,207 @@ fn discarded_stack_literals_share_the_join_block() {
             .filter(|e| e.to == joins[0].id)
             .count(),
         2
+    );
+}
+
+fn equivalent(input: &Input, artifact: &Artifact, callvalue: u64) {
+    equivalent_data(input, artifact, callvalue, Vec::new());
+}
+
+fn equivalent_data(input: &Input, artifact: &Artifact, callvalue: u64, calldata: Vec<u8>) {
+    let mut host = MemoryHost::new(input, calldata);
+    host.context.insert(0x34, U256::from(callvalue));
+    let mut raw_host = host.clone();
+    let limits = ExecutionLimits::default();
+    let raw = execute_bytecode(input, &mut raw_host, &limits).unwrap();
+    for stage in artifact
+        .stages
+        .iter()
+        .filter(|stage| stage.kind != StageKind::Decoded)
+    {
+        let mut graph_host = host.clone();
+        let graph = execute_ir(stage, &mut graph_host, &limits).unwrap();
+        assert_eq!(raw.outcome, graph.outcome);
+        assert_eq!(raw.observations(), graph.observations());
+        assert_eq!(raw_host, graph_host);
+        if stage.ir.structured.is_some() {
+            let mut syntax_host = host.clone();
+            let syntax = execute_structured(stage, &mut syntax_host, &limits).unwrap();
+            assert_eq!(raw.outcome, syntax.outcome);
+            assert_eq!(raw.observations(), syntax.observations());
+            assert_eq!(raw_host, syntax_host);
+        }
+    }
+}
+
+#[test]
+fn code_constant_computed_continuations_keep_each_internal_return() {
+    let mut a = Asm::default();
+    for label in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+        a.number(6)
+            .op(0x58)
+            .op(0x01)
+            .target("helper")
+            .op(0x56)
+            .dest(label);
+    }
+    a.op(0x00).dest("helper").op(0x56);
+    let input = a.finish();
+    let helper = input.runtime_bytecode.len() - 2;
+    let artifact = decompile(&input, &Config::default());
+    assert_eq!(
+        artifact.completion,
+        Completion::Complete,
+        "{:?}",
+        artifact.diagnostics
+    );
+    let returns: Vec<_> = baseline(&artifact)
+        .ir
+        .blocks
+        .iter()
+        .filter(|block| block.source.unwrap().pc == helper)
+        .collect();
+    assert_eq!(returns.len(), 9);
+    assert!(
+        returns
+            .iter()
+            .all(|block| !block.terminator.is_partial() && block.terminator.edges().len() == 1)
+    );
+    equivalent(&input, &artifact, 0);
+}
+
+#[test]
+fn discarded_computed_code_constants_do_not_partition_data_only_joins() {
+    let mut a = Asm::default();
+    a.op(0x34)
+        .target("right")
+        .op(0x57)
+        .target("left_data")
+        .number(0)
+        .op(0x01)
+        .target("join")
+        .op(0x56)
+        .dest("right")
+        .target("right_data")
+        .number(0)
+        .op(0x01)
+        .dest("join")
+        .op(0x50)
+        .op(0x00)
+        .dest("left_data")
+        .op(0x00)
+        .dest("right_data")
+        .op(0x00);
+    let input = a.finish();
+    let artifact = decompile(&input, &Config::default());
+    assert_eq!(artifact.completion, Completion::Complete);
+    let joins: Vec<_> = baseline(&artifact)
+        .ir
+        .blocks
+        .iter()
+        .filter(|block| block.operations.iter().any(|op| op.opcode == 0x50))
+        .collect();
+    assert_eq!(joins.len(), 1);
+    equivalent(&input, &artifact, 0);
+    equivalent(&input, &artifact, 1);
+}
+
+#[test]
+fn captured_computed_memory_returns_have_complete_continuations() {
+    let program = Program::from_hex_with_fork(
+        include_str!("fixtures/recovery/computed-return-c1a43d3e.hex"),
+        Fork::Osaka,
+    )
+    .unwrap();
+    let input = Input::new(program.bytes().to_vec(), Fork::Osaka);
+    assert_eq!(
+        alloy_primitives::keccak256(&input.runtime_bytecode).to_string(),
+        "0xc1a43d3e88a7fbeb6e4a573a9246ac8272f8f540c6b68b6ff2990e02c0108637"
+    );
+    let artifact = decompile(&input, &Config::default());
+    assert_eq!(
+        artifact.completion,
+        Completion::Complete,
+        "{:?}",
+        artifact.diagnostics
+    );
+    let stage = baseline(&artifact);
+    for pc in [2721, 2855] {
+        let returns: Vec<_> = stage
+            .ir
+            .blocks
+            .iter()
+            .filter(|block| block.source.unwrap().pc == pc)
+            .collect();
+        assert!(!returns.is_empty());
+        assert!(returns.iter().all(|block| !block.terminator.is_partial()));
+    }
+    equivalent(&input, &artifact, 0);
+    for selector in [0xce96e098_u32, 0xfee1de3a, 0x70a08231] {
+        let mut calldata = selector.to_be_bytes().to_vec();
+        calldata.resize(4 + 6 * 32, 0);
+        equivalent_data(&input, &artifact, 0, calldata);
+    }
+}
+
+fn zero_guarded_memory_jump(independent: bool) -> Input {
+    let mut a = Asm::default();
+    a.number(64).number(0).number(0).op(0x37).number(0).op(0x51);
+    if independent {
+        a.number(32).op(0x51);
+    } else {
+        a.op(0x80);
+    }
+    a.op(0x15)
+        .target("zero")
+        .op(0x57)
+        .op(0x50)
+        .op(0x34)
+        .op(0x15)
+        .target("joined")
+        .op(0x56)
+        .dest("zero")
+        .dest("joined")
+        .op(0x56)
+        .dest("done")
+        .op(0x00);
+    a.finish()
+}
+
+#[test]
+fn exact_zero_edge_refines_this_volatile_read_without_assuming_other_reads_equal() {
+    let input = zero_guarded_memory_jump(false);
+    let artifact = decompile(&input, &Config::default());
+    assert_eq!(
+        artifact.completion,
+        Completion::Complete,
+        "{:?}",
+        artifact.diagnostics
+    );
+    for value in [0, 23] {
+        for callvalue in [0, 1] {
+            let mut data = U256::from(value).to_be_bytes::<32>().to_vec();
+            data.extend(U256::ZERO.to_be_bytes::<32>());
+            equivalent_data(&input, &artifact, callvalue, data);
+        }
+    }
+    let input = zero_guarded_memory_jump(true);
+    let artifact = decompile(&input, &Config::default());
+    assert_eq!(artifact.completion, Completion::Partial);
+    let done = input.runtime_bytecode.len() - 2;
+    let mut data = U256::from(done).to_be_bytes::<32>().to_vec();
+    data.extend(U256::ZERO.to_be_bytes::<32>());
+    let mut host = MemoryHost::new(&input, data);
+    let raw = execute_bytecode(&input, &mut host, &ExecutionLimits::default()).unwrap();
+    assert!(matches!(
+        raw.outcome,
+        evm_decompile::ExecutionOutcome::Exit { .. }
+    ));
+    assert!(
+        baseline(&artifact)
+            .ir
+            .blocks
+            .iter()
+            .any(|block| block.terminator.is_partial())
     );
 }

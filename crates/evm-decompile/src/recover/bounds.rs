@@ -41,6 +41,9 @@ pub(super) struct Bounds {
     // Ordinary mathematical left + coefficient * right <= intercept.
     sums: BTreeMap<Key, U256>,
     predicates: BTreeMap<EntityId, Comparison>,
+    // Preserve the operands of same-block Boolean conjunction/disjunction so
+    // an ABI bounds check can constrain both the offset and the length.
+    boolean_ops: BTreeMap<EntityId, (u8, EntityId, EntityId)>,
     // ISZERO chains describe a test of one SSA value in this block execution.
     zero_tests: BTreeMap<EntityId, (EntityId, bool)>,
     inputs: BTreeMap<InputIdentity, Span>,
@@ -53,13 +56,31 @@ impl Bounds {
             .saturating_add(self.pairs.len().saturating_mul(5))
             .saturating_add(self.sums.len().saturating_mul(5))
             .saturating_add(self.predicates.len().saturating_mul(20))
+            .saturating_add(self.boolean_ops.len().saturating_mul(4))
             .saturating_add(self.zero_tests.len().saturating_mul(4))
             .saturating_add(self.inputs.len().saturating_mul(8))
             .saturating_add(1)
     }
+    pub(super) fn has_predicates(&self) -> bool {
+        !self.predicates.is_empty() || !self.zero_tests.is_empty() || !self.boolean_ops.is_empty()
+    }
     pub(super) fn forget_predicates(&mut self) {
         self.predicates.clear();
+        self.boolean_ops.clear();
         self.zero_tests.clear();
+    }
+    pub(super) fn assume_exact_slot(&mut self, slot: usize, word: U256) -> bool {
+        let Some(span) = self.ranges.get_mut(slot) else {
+            return true;
+        };
+        if word < span.low || word > span.high {
+            return false;
+        }
+        *span = Span {
+            low: word,
+            high: word,
+        };
+        true
     }
     fn span(&self, stack: &[Cell], slot: usize) -> Span {
         self.ranges
@@ -252,23 +273,20 @@ impl Bounds {
     fn duplicate(&mut self, slot: usize) {
         let next = self.ranges.len();
         self.ranges.push(self.ranges[slot]);
-        let old = self.pairs.clone();
-        for ((left, right, a), b) in old {
-            if left == slot {
-                self.insert((next, right, a), b);
-            }
-            if right == slot {
-                self.insert((left, next, a), b);
-            }
-        }
-        let old = self.sums.clone();
-        for ((left, right, a), b) in old {
-            if left == slot {
-                self.insert_sum((next, right, a), b);
-            }
-            if right == slot {
-                self.insert_sum((left, next, a), b);
-            }
+        for relations in [&mut self.pairs, &mut self.sums] {
+            let additions: Vec<_> = relations
+                .iter()
+                .filter_map(|(&(left, right, coeff), &bound)| {
+                    if left == slot {
+                        Some(((next, right, coeff), bound))
+                    } else if right == slot {
+                        Some(((left, next, coeff), bound))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            relations.extend(additions);
         }
     }
     fn swap(&mut self, left: usize, right: usize) {
@@ -282,14 +300,15 @@ impl Bounds {
                 i
             }
         };
-        self.pairs = std::mem::take(&mut self.pairs)
-            .into_iter()
-            .map(|((l, r, a), b)| ((rename(l), rename(r), a), b))
-            .collect();
-        self.sums = std::mem::take(&mut self.sums)
-            .into_iter()
-            .map(|((l, r, a), b)| ((rename(l), rename(r), a), b))
-            .collect();
+        for relations in [&mut self.pairs, &mut self.sums] {
+            let changed: Vec<_> = relations
+                .extract_if(.., |&(l, r, _), _| {
+                    l == left || l == right || r == left || r == right
+                })
+                .map(|((l, r, a), b)| ((rename(l), rename(r), a), b))
+                .collect();
+            relations.extend(changed);
+        }
     }
     fn step(
         &mut self,
@@ -300,18 +319,25 @@ impl Bounds {
     ) {
         let before = self.ranges.len();
         let retained = before - args.len();
-        let old = std::mem::take(&mut self.pairs);
-        let old_sums = std::mem::take(&mut self.sums);
-        for (&(left, right, a), &b) in &old {
-            if left < retained && right < retained {
-                self.insert((left, right, a), b);
+        // Slots below the operands keep their numbering. Leave their
+        // relations in place; only consumed operands can contribute facts
+        // about arithmetic results. PUSH has no affected relationships.
+        let removed = |map: &mut BTreeMap<Key, U256>, keep: bool| -> Vec<(Key, U256)> {
+            if args.is_empty() {
+                return Vec::new();
             }
-        }
-        for (&(left, right, a), &b) in &old_sums {
-            if left < retained && right < retained {
-                self.insert_sum((left, right, a), b);
+            if keep {
+                map.extract_if(.., |&(left, right, _), _| {
+                    left >= retained || right >= retained
+                })
+                .collect()
+            } else {
+                map.retain(|&(left, right, _), _| left < retained && right < retained);
+                Vec::new()
             }
-        }
+        };
+        let old = removed(&mut self.pairs, opcode == 0x01);
+        let old_sums = removed(&mut self.sums, matches!(opcode, 0x01 | 0x03));
         let mut range = output.map(|v| Span::of(&v.abstract_value));
         if opcode == 0x01 && output.is_some() {
             let upper = args[0]
@@ -339,7 +365,7 @@ impl Bounds {
                     {
                         range.low = range.low.max(low);
                     }
-                    for (&(left, right, a), &b) in &old {
+                    for &((left, right, a), b) in &old {
                         if left == slot
                             && right < retained
                             && let Some(b) = b.checked_add(increment)
@@ -375,7 +401,7 @@ impl Bounds {
                 if !ordinary {
                     continue;
                 }
-                for (&(left, right, a), &b) in &old_sums {
+                for &((left, right, a), b) in &old_sums {
                     let replaced = if left == slot && right < retained {
                         Some(((retained, right, a), delta))
                     } else if right == slot && left < retained {
@@ -398,6 +424,16 @@ impl Bounds {
             }
         }
         if let Some(output) = output {
+            if matches!(opcode, 0x16 | 0x17)
+                && args.iter().any(|cell| {
+                    self.predicates.contains_key(&cell.value)
+                        || self.zero_tests.contains_key(&cell.value)
+                        || self.boolean_ops.contains_key(&cell.value)
+                })
+            {
+                self.boolean_ops
+                    .insert(output.value, (opcode, args[0].value, args[1].value));
+            }
             if opcode == 0x15 {
                 let tested = args[0].value;
                 let (root, inverted) = self
@@ -450,11 +486,38 @@ impl Bounds {
             .or_insert(range);
     }
     fn assume(&mut self, stack: &[Cell], condition: EntityId, nonzero: bool) {
+        if self.boolean_ops.is_empty() {
+            self.assume_one(stack, condition, nonzero);
+            return;
+        }
+        let mut pending = vec![(condition, nonzero)];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some((value, truth)) = pending.pop() {
+            if !seen.insert((value, truth)) {
+                continue;
+            }
+            self.assume_one(stack, value, truth);
+            let (root, inverted) = self
+                .zero_tests
+                .get(&value)
+                .copied()
+                .unwrap_or((value, false));
+            if let Some(&(op, left, right)) = self.boolean_ops.get(&root) {
+                let positive = truth != inverted;
+                // These implications also hold for arbitrary EVM words.
+                if (op == 0x17 && !positive) || (op == 0x16 && positive) {
+                    pending.push((left, positive));
+                    pending.push((right, positive));
+                }
+            }
+        }
+    }
+
+    fn assume_one(&mut self, stack: &[Cell], condition: EntityId, nonzero: bool) {
         let tested = self.zero_tests.get(&condition).copied();
-        // Truth determines the exact value of a Boolean. An induction
-        // relation also consumes a nonzero counter to justify a checked
-        // decrement. General word constraints use the existing comparisons
-        // and path relation machinery.
+        // Zero is exact for any current word alias. Nonzero integer bounds
+        // remain restricted to Booleans and checked induction relationships;
+        // other words retain the existing source-replay proof policy.
         let mut induction = Vec::new();
         if !self.sums.is_empty() {
             induction.resize(stack.len(), false);
@@ -464,9 +527,6 @@ impl Bounds {
             }
         }
         for (slot, (cell, span)) in stack.iter().zip(&mut self.ranges).enumerate() {
-            if span.high > U256::from(1) && !induction.get(slot).copied().unwrap_or(false) {
-                continue;
-            }
             let truth = if cell.value == condition {
                 nonzero
             } else if let Some((root, inverted)) = tested
@@ -477,8 +537,13 @@ impl Bounds {
                 continue;
             };
             if truth {
+                if span.high > U256::from(1) && !induction.get(slot).copied().unwrap_or(false) {
+                    continue;
+                }
                 span.low = span.low.max(U256::from(1));
             } else {
+                // A false word or true ISZERO proves exactly zero, including
+                // volatile reads without an immutable symbolic expression.
                 span.high = U256::ZERO;
             }
         }

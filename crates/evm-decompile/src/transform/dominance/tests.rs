@@ -1,5 +1,6 @@
 //! Scheduling preserves the complete equation, including unreachable cycles.
 use super::*;
+use crate::Terminator;
 use crate::{Block, Cancellation, Config, Edge, EdgeKind, Fork, Input};
 
 fn graph(n: u64, links: &[(u64, u64)]) -> Ir {
