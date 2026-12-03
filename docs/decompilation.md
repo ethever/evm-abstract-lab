@@ -432,3 +432,9 @@ CALL/CALLCODE 显示 `value` 参数，DELEGATECALL/STATICCALL 的六项参数中
 `evm-decompile` 负责本地恢复、IR 转换和验证；轻量的 `evm-decompile-model` 保存可传输的 IR、阶段和来源类型。服务端适配请求并使用共享的有界任务调度。前端消费模型和协议，不依赖反编译运行时，也不自行推断转换历史。
 
 后续阅读：[SSA 与值事实](ssa-normalization.md)、[上下文与收敛](21-context-and-convergence.md)、[本地验证流程](local-ci.md)。
+
+## 精确跳转目标的独立计数
+
+`evm-abstract decompile --hex 5f355f1a565b005b00 --format target-proof` 输出独立的目标审计。管线状态、文本导出和逐上下文的目标证据分别记录。审计先从原 runtime 重新解码合法 JUMPDEST，检查 Baseline 的栈操作数、边实参和顺序后继，再用独立的有限字求值检查所报告目标是否覆盖原指令的可能结果。每个合法目标还要有一条独立 REVM 交易实际走到它。所有非法目标归入同一 EVM InvalidJump 异常出口，声称该出口可达时也要有见证。入口程序存在一条未证明的边或开放出口时，严格计数保留为未完成。
+
+`--target-witnesses cases.json` 可向此格式提供可复跑的交易输入。文件是 JSON 数组，每项可给出十六进制 `calldata`、`caller`、合约 `address`、区块 `coinbase` 和 `value`。每条交易在所选 fork 的独立初始世界中运行，报告保留使用的输入和每个目标对应的见证编号。未提供文件时，审计可从字节码入口生成一组 calldata 做重放。只有实际执行的转移能增加可达证据。遇到未绑定的外部状态读取，审计只使用此前实际走过的前缀。特定主网部署在某个历史状态下的可达性需要相应的历史执行证据。

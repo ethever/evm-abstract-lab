@@ -1,6 +1,13 @@
 //! Thin CLI adapter for the independent local decompiler library.
 
-use crate::{Input, TextFormat, error::CliError};
+mod target_proof;
+use crate::{Input, error::CliError};
+#[derive(Clone, Copy, ValueEnum)]
+enum DecompileFormat {
+    Text,
+    Json,
+    TargetProof,
+}
 use clap::{Args, ValueEnum};
 use evm_abstract::analysis::control::Control;
 
@@ -36,9 +43,12 @@ enum ExecutionDomain {
 pub(crate) struct DecompileArgs {
     #[command(flatten)]
     input: Input,
-    /// Text contains structured code; JSON retains all IR stages and origins.
+    /// Text renders structured code; JSON retains IR; target-proof audits exact jump destinations with REVM.
     #[arg(long, value_enum, default_value = "text")]
-    format: TextFormat,
+    format: DecompileFormat,
+    /// JSON cases for target-proof: calldata (hex), caller, and optional transaction value.
+    #[arg(long, value_name = "FILE")]
+    target_witnesses: Option<std::path::PathBuf>,
     /// Strategy for known irreducible control flow, independent of unknown jumps.
     #[arg(long, value_enum, default_value = "dispatcher")]
     strategy: Strategy,
@@ -88,6 +98,13 @@ pub(crate) struct DecompileArgs {
 }
 
 pub(crate) fn run(args: DecompileArgs, control: &Control) -> Result<(String, bool), CliError> {
+    if args.target_witnesses.is_some() && !matches!(args.format, DecompileFormat::TargetProof) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--target-witnesses requires --format target-proof",
+        )
+        .into());
+    }
     let (text, fork) = args.input.load_text()?;
     let input = evm_decompile::Input::new(evm_bytecode::parse_hex(&text)?, fork);
     let mut readability = if let Some(path) = &args.readability_config {
@@ -137,14 +154,29 @@ pub(crate) fn run(args: DecompileArgs, control: &Control) -> Result<(String, boo
     let artifact = evm_decompile::decompile_with_cancel(&input, &config, control.cancellation());
     let complete = artifact.completion == evm_decompile::Completion::Complete;
     let (output, exported) = match args.format {
-        TextFormat::Text => {
+        DecompileFormat::Text => {
             let export = evm_decompile::export_text(&artifact, control.cancellation());
             (
                 export.text,
                 export.status == evm_decompile::TextExportStatus::Complete,
             )
         }
-        TextFormat::Json => (serde_json::to_string_pretty(&artifact)?, true),
+        DecompileFormat::Json => (serde_json::to_string_pretty(&artifact)?, true),
+        DecompileFormat::TargetProof => {
+            let cases = match args.target_witnesses {
+                Some(path) => {
+                    serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path)?))?
+                }
+                None => target_proof::proposals(&input),
+            };
+            let export = evm_decompile::export_text(&artifact, control.cancellation());
+            let proof = target_proof::Report::check(
+                &artifact,
+                export.status == evm_decompile::TextExportStatus::Complete,
+                &cases,
+            );
+            (serde_json::to_string_pretty(&proof)?, proof.exact_complete)
+        }
     };
     Ok((output, complete && exported))
 }

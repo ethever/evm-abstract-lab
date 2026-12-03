@@ -18,6 +18,7 @@ default = []
 imbl    = ["evm-abstract/imbl"]
 
 [dependencies]
+revm                       = { version = "=43.0.3", default-features = false, features = ["std"] }
 evm-bytecode               = { path = "../evm-bytecode" }
 evm-decompile              = { path = "../evm-decompile" }
 evm-abstract               = { path = "../evm-abstract" }
