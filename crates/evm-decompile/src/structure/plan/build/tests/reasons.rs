@@ -225,6 +225,7 @@ fn expanding_suffix() -> Ir {
                 edges: vec![EntityId(e), EntityId(e + 1)],
                 unresolved: false,
                 invalid_targets: vec![],
+                invalid_fallback: false,
             },
         ));
         for arm in 0..2 {

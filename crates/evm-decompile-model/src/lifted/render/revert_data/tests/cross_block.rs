@@ -162,6 +162,7 @@ impl Graph {
             else_edge: Some(no),
             unresolved: false,
             invalid_targets: vec![],
+            invalid_fallback: false,
         };
         (yes, no)
     }

@@ -62,6 +62,49 @@ fn equality_chains_and_bijective_arithmetic_prove_exact_words() {
 }
 
 #[test]
+fn nonzero_byte_observations_bound_only_the_index_and_zero_keeps_the_tail() {
+    let limits = RelationLimits::default();
+    let index = ExprId::input(0, Symbol::ChainId);
+    let word = ExprId::input(0, Symbol::CalldataWord(U256::ZERO));
+    let byte = op(opcode::BYTE, &[index.clone(), word]);
+    for truth_only in [false, true] {
+        let mut state = RelationState::default();
+        if truth_only {
+            state.assume(&byte, true, &limits, product_algebra().borrowed());
+        } else {
+            state.add_equal(&byte, &c(69), &limits, product_algebra().borrowed());
+        }
+        for allowed in [0, 1, 31] {
+            assert!(includes(
+                &state.local_value(&index, &limits, product_algebra().borrowed()),
+                U256::from(allowed)
+            ));
+        }
+        for excluded in [U256::from(32), U256::MAX] {
+            assert_eq!(
+                state.can_equal(&index, excluded, &limits, product_algebra().borrowed()),
+                CheckResult::ProvenImpossible
+            );
+        }
+    }
+    let mut zero = RelationState::default();
+    zero.add_equal(&byte, &c(0), &limits, product_algebra().borrowed());
+    assert!(includes(
+        &zero.local_value(&index, &limits, product_algebra().borrowed()),
+        U256::from(32)
+    ));
+    assert!(includes(
+        &zero.local_value(&index, &limits, product_algebra().borrowed()),
+        U256::MAX
+    ));
+    let mut impossible = RelationState::default();
+    assert_eq!(
+        impossible.add_equal(&byte, &c(256), &limits, product_algebra().borrowed()),
+        CheckResult::ProvenImpossible
+    );
+}
+
+#[test]
 fn masks_exclude_impossible_bits_and_keep_every_unproved_high_bit() {
     let limits = RelationLimits::default();
     let x = ExprId::fresh().unwrap();

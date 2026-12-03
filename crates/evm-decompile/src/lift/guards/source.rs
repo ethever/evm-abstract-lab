@@ -196,7 +196,7 @@ impl<'a> Source<'a> {
                         .filter(|(a,b)| graph.blocks.get(&a.from).is_some_and(|index|
                             matches!(&ir.blocks[*index].terminator, Terminator::Branch {
                                 condition: c, then_edges, else_edge: Some(e), unresolved: false,
-                                invalid_targets, .. } if c == condition && then_edges.as_slice() == [a.id]
+                                invalid_targets, invalid_fallback: false, .. } if c == condition && then_edges.as_slice() == [a.id]
                                     && *e == b.id && invalid_targets.is_empty())))
                         .map(|(a,_)| a.from);
                     let end = match (first.falls_through, second.falls_through) {
@@ -238,6 +238,7 @@ impl<'a> Source<'a> {
                                 edges,
                                 unresolved: false,
                                 invalid_targets,
+                                invalid_fallback: false,
                                 ..
                             } if invalid_targets.is_empty() => Some(edges),
                             _ => None,

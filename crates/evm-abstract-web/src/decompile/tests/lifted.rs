@@ -254,7 +254,7 @@ fn lifted_masks_faults_and_unresolved_boundaries_are_visible() {
     for (bytecode, required) in [
         ("5f3560ff165f5260205ff3", " & "),
         ("50", "not completed"),
-        ("5f3556", "unresolved"),
+        ("5f35565b00", "unresolved"),
         ("5f56", "invalid"),
     ] {
         let (ctx, mut workspace) = workspace(artifact(bytecode));
@@ -335,7 +335,7 @@ fn assert_residual_jump(bytecode: &str, qualifier: &str, partial: bool) {
 
 #[test]
 fn lifted_residual_computed_jump_uses_typed_target_and_keeps_partial_boundary() {
-    assert_residual_jump("5f3560010156", "unresolved_target (partial)", true);
+    assert_residual_jump("5f35600101565b00", "unresolved_target (partial)", true);
 }
 
 #[test]
@@ -348,7 +348,7 @@ fn lifted_residual_conditional_jump_uses_typed_target_and_simplified_predicate()
     // The true arm has an unresolved computed target; the false arm either
     // reaches STOP or falls off the runtime. Both must retain the true exit.
     for suffix in ["00", ""] {
-        let artifact = artifact(&format!("6020355f351015151560403560010157{suffix}"));
+        let artifact = artifact(&format!("5b6020355f351015151560403560010157{suffix}"));
         let stage = artifact.current().unwrap();
         let block = stage
             .ir
@@ -471,7 +471,7 @@ fn assert_final_branch(bytecode: &str, qualifier: &str) {
 
 #[test]
 fn lifted_final_unknown_conditional_keeps_true_partial_exit_and_false_stop_in_both_routes() {
-    assert_final_branch("5f3560203557", "unresolved_target (partial)");
+    assert_final_branch("5b5f3560203557", "unresolved_target (partial)");
 }
 
 #[test]

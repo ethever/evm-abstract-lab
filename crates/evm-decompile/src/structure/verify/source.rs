@@ -105,6 +105,7 @@ impl<'a> Source<'a> {
                 Terminator::Jump {
                     edges,
                     unresolved: false,
+                    invalid_fallback: false,
                     invalid_targets,
                     ..
                 } => edges.as_slice() == [edge] && invalid_targets.is_empty(),
@@ -114,6 +115,7 @@ impl<'a> Source<'a> {
                 Terminator::Branch {
                     then_edges,
                     unresolved: false,
+                    invalid_fallback: false,
                     invalid_targets,
                     ..
                 } => then_edges.as_slice() == [edge] && invalid_targets.is_empty(),

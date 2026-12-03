@@ -756,6 +756,38 @@ impl RelationState {
         Ok(answer)
     }
 
+    /// Retain an equality and check its consequences through the caller's work
+    /// ledger. A retention refusal preserves the old state; an undetermined
+    /// check keeps the successfully retained, sound equality.
+    pub fn add_equal_budgeted<D: EvmNumericAlgebra>(
+        &mut self,
+        left: &ExprId,
+        right: &ExprId,
+        limits: &RelationLimits,
+        budget: &mut crate::resource::WorkBudget,
+        domain: AlgebraRef<'_, D>,
+    ) -> Result<CheckResult, QueryReason> {
+        if self.bottom {
+            return Ok(CheckResult::ProvenImpossible);
+        }
+        self.retain(
+            Constraint::Equal {
+                left: left.clone(),
+                right: right.clone(),
+            },
+            limits,
+        )?;
+        let answer = match local::project(self, None, None, limits, Some(budget), domain) {
+            Ok(None) => CheckResult::ProvenImpossible,
+            Ok(Some(_)) => CheckResult::MayBeFeasible,
+            Err(reason) => CheckResult::Undetermined(reason),
+        };
+        if answer == CheckResult::ProvenImpossible {
+            self.bottom = true;
+        }
+        Ok(answer)
+    }
+
     /// Retain an assumption before checking its feasibility.
     ///
     /// `Err` leaves this state unchanged because the assumption did not fit its

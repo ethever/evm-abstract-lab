@@ -46,7 +46,11 @@ fn both_policies_and_partial_results_cross_the_real_compressed_http_boundary() {
             DecompileStrategy::CodeDuplication,
             Completion::Complete,
         ),
-        ("5f3556", DecompileStrategy::Dispatcher, Completion::Partial),
+        (
+            "5f35565b00",
+            DecompileStrategy::Dispatcher,
+            Completion::Partial,
+        ),
     ] {
         let input = DecompileRequest {
             bytecode: bytecode.into(),

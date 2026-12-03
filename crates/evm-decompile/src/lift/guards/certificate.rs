@@ -108,6 +108,7 @@ fn verify_guard(
         else_edge: Some(other),
         unresolved: false,
         invalid_targets,
+        invalid_fallback: false,
         ..
     } = &ir.blocks[index].terminator
     else {

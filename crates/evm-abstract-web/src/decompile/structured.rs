@@ -556,6 +556,7 @@ fn render(
                         else_edge: None,
                         unresolved,
                         invalid_targets,
+                        invalid_fallback,
                         ..
                     } if index.branch_arm(ir, node.id) == Some(true) => jump_boundary(
                         if scope.lifted.is_some() {
@@ -565,7 +566,7 @@ fn render(
                         },
                         then_edges,
                         *unresolved,
-                        !invalid_targets.is_empty(),
+                        *invalid_fallback || !invalid_targets.is_empty(),
                     ),
                     term => projected_terminator(block.id, term, ir, index, scope),
                 };
@@ -609,6 +610,25 @@ fn render(
                 emit(output, node.id, indent + 1, "}");
             }
             if *unresolved {
+                if let Some(raw) = index.block(ir, *block) {
+                    let invalid_targets = match &raw.terminator {
+                        Terminator::Jump {
+                            invalid_targets, ..
+                        }
+                        | Terminator::Branch {
+                            invalid_targets, ..
+                        } => invalid_targets.as_slice(),
+                        _ => &[],
+                    };
+                    for target in invalid_targets {
+                        emit(
+                            output,
+                            node.id,
+                            indent + 1,
+                            format!("target {target:#x}: exception(\"invalid jump destination\");"),
+                        );
+                    }
+                }
                 emit(
                     output,
                     node.id,
@@ -913,18 +933,20 @@ fn projected_terminator(
             edges: known,
             unresolved,
             invalid_targets,
+            invalid_fallback,
             ..
         } => jump_boundary(
             projected_target(block, ir, index, scope),
             known,
             *unresolved,
-            !invalid_targets.is_empty(),
+            *invalid_fallback || !invalid_targets.is_empty(),
         ),
         Terminator::Branch {
             then_edges,
             else_edge,
             unresolved,
             invalid_targets,
+            invalid_fallback,
             ..
         } => {
             let condition = semantic
@@ -948,7 +970,7 @@ fn projected_terminator(
                 } else {
                     ""
                 },
-                if invalid_targets.is_empty() {
+                if !invalid_fallback && invalid_targets.is_empty() {
                     ""
                 } else {
                     " exceptional_invalid_target;"
@@ -1118,6 +1140,7 @@ pub(super) fn terminator(term: &Terminator) -> String {
             edges,
             unresolved,
             invalid_targets,
+            invalid_fallback,
         } => format!(
             "jump {} via [{}]{}{};",
             value(*target),
@@ -1131,7 +1154,7 @@ pub(super) fn terminator(term: &Terminator) -> String {
             } else {
                 ""
             },
-            if invalid_targets.is_empty() {
+            if !invalid_fallback && invalid_targets.is_empty() {
                 ""
             } else {
                 " + exceptional_invalid_target"
@@ -1144,6 +1167,7 @@ pub(super) fn terminator(term: &Terminator) -> String {
             else_edge,
             unresolved,
             invalid_targets,
+            invalid_fallback,
         } => format!(
             "branch {} != 0: jump {} via [{}]; else {};{}{}",
             value(*condition),
@@ -1162,7 +1186,7 @@ pub(super) fn terminator(term: &Terminator) -> String {
             } else {
                 ""
             },
-            if invalid_targets.is_empty() {
+            if !invalid_fallback && invalid_targets.is_empty() {
                 ""
             } else {
                 " exceptional_invalid_target;"

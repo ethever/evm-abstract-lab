@@ -65,6 +65,7 @@ fn branch() -> Ir {
                     else_edge: Some(id(21)),
                     unresolved: false,
                     invalid_targets: vec![],
+                    invalid_fallback: false,
                 },
             ),
             block(
@@ -315,6 +316,7 @@ fn unknown_and_known_invalid_boundaries_stay_distinct_even_without_edges() {
                     edges: vec![],
                     unresolved,
                     invalid_targets: vec![],
+                    invalid_fallback: false,
                 },
             )],
             ..Ir::default()
@@ -489,6 +491,7 @@ fn indirect_target_arms_and_unknown_boundary_are_exact() {
         edges: vec![id(20), id(21)],
         unresolved: true,
         invalid_targets: vec![],
+        invalid_fallback: false,
     };
     for edge in &mut ir.edges {
         edge.kind = EdgeKind::Jump;
@@ -551,6 +554,7 @@ fn indirect_target_arms_and_unknown_boundary_are_exact() {
         edges: vec![id(20)],
         unresolved: true,
         invalid_targets: vec![],
+        invalid_fallback: false,
     };
     let mut bad = empty();
     let body = node(&mut bad, K::Block { block: id(1) });
@@ -570,6 +574,7 @@ fn dispatcher_escape_must_follow_actual_sequence_anchors() {
         else_edge: Some(id(21)),
         unresolved: false,
         invalid_targets: vec![],
+        invalid_fallback: false,
     };
     ir.edges[0].to = id(1);
     ir.edges[1].to = id(2);

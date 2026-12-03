@@ -5,7 +5,10 @@
 //! A separately admitted write extent proves untouched zero suffixes. Unknown
 //! allocation arithmetic never becomes a pointer convention.
 use crate::{EntityId, FactScope, Ir, Operation, U256, Value, ValueKind};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 mod access;
 mod cycles;
@@ -69,13 +72,13 @@ pub(super) struct Memory<'a, P> {
     pub ir: &'a Ir,
     pub operations: BTreeMap<EntityId, &'a Operation>,
     operation_blocks: BTreeMap<EntityId, EntityId>,
-    cyclic_blocks: BTreeSet<EntityId>,
+    cyclic_blocks: Cow<'a, BTreeSet<EntityId>>,
     values: BTreeMap<EntityId, &'a Value>,
     blocks: BTreeMap<EntityId, &'a crate::Block>,
     incoming: BTreeMap<EntityId, Vec<&'a crate::Edge>>,
     words: BTreeMap<EntityId, Word>,
-    certified: BTreeMap<EntityId, Word>,
-    certified_extents: BTreeMap<EntityId, Word>,
+    certified: Cow<'a, BTreeMap<EntityId, Word>>,
+    certified_extents: Cow<'a, BTreeMap<EntityId, Word>>,
     return_data_size_bound: Option<U256>,
     memory_end_bound: Option<U256>,
     loads: BTreeMap<(EntityId, U256), Option<Word>>,
@@ -87,8 +90,33 @@ pub(super) struct Memory<'a, P> {
     pub refused: bool,
     recursion: usize,
 }
+
+/// Independently replayed facts for one borrowed, immutable primitive witness.
+/// Only a single certification call shares this result; no supplied byte proof
+/// or previously stored validation status contributes to its construction.
+pub(in crate::lift) struct SourceFacts<'a> {
+    ir: &'a Ir,
+    cyclic_blocks: BTreeSet<EntityId>,
+    analysis: relations::Analysis,
+}
+impl<'a> SourceFacts<'a> {
+    pub fn new(ir: &'a Ir, pay: &mut impl FnMut(usize) -> bool) -> Option<Self> {
+        execution_bound(ir)?;
+        Some(Self {
+            ir,
+            cyclic_blocks: cycles::blocks(ir, pay)?,
+            analysis: relations::analyze(ir, pay)?,
+        })
+    }
+}
 impl<'a, P: FnMut(usize) -> bool> Memory<'a, P> {
-    pub fn new(ir: &'a Ir, mut pay: P) -> Option<Self> {
+    pub fn new(ir: &'a Ir, pay: P) -> Option<Self> {
+        Self::prepare(ir, pay, None)
+    }
+    pub fn with_source_facts(ir: &'a Ir, pay: P, facts: &'a SourceFacts<'_>) -> Option<Self> {
+        Self::prepare(ir, pay, Some(facts))
+    }
+    fn prepare(ir: &'a Ir, mut pay: P, facts: Option<&'a SourceFacts<'_>>) -> Option<Self> {
         if !pay(ir
             .values
             .len()
@@ -107,13 +135,30 @@ impl<'a, P: FnMut(usize) -> bool> Memory<'a, P> {
         for edge in &ir.edges {
             incoming.entry(edge.to).or_default().push(edge);
         }
-        let cyclic_blocks = cycles::blocks(ir, &mut pay)?;
-        let certified = relations::analyze(ir, &mut pay)?;
+        let (cyclic_blocks, certified, certified_extents) = if let Some(facts) = facts {
+            // A cache for another IR, even an equal clone, is not authority for
+            // this witness. The shared borrow prevents mutation while reused.
+            if !std::ptr::eq(facts.ir, ir) || !pay(1) {
+                return None;
+            }
+            (
+                Cow::Borrowed(&facts.cyclic_blocks),
+                Cow::Borrowed(&facts.analysis.words),
+                Cow::Borrowed(&facts.analysis.extents),
+            )
+        } else {
+            let facts = SourceFacts::new(ir, &mut pay)?;
+            (
+                Cow::Owned(facts.cyclic_blocks),
+                Cow::Owned(facts.analysis.words),
+                Cow::Owned(facts.analysis.extents),
+            )
+        };
         Some(Self {
             ir,
             cyclic_blocks,
-            certified: certified.words,
-            certified_extents: certified.extents,
+            certified,
+            certified_extents,
             return_data_size_bound,
             memory_end_bound,
             blocks: ir.blocks.iter().map(|b| (b.id, b)).collect(),

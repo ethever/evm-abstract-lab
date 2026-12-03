@@ -504,15 +504,23 @@ impl<'a, H: SemanticHost> Runtime<'a, H> {
                 target,
                 edges,
                 unresolved,
-                ..
-            } => self.target(*target, edges, *unresolved)?,
+                invalid_targets,
+                invalid_fallback,
+            } => self.target(
+                *target,
+                edges,
+                *unresolved,
+                invalid_targets,
+                *invalid_fallback,
+            )?,
             Terminator::Branch {
                 condition,
                 target,
                 then_edges,
                 else_edge,
                 unresolved,
-                ..
+                invalid_targets,
+                invalid_fallback,
             } => {
                 if self.value(*condition)? == U256::ZERO {
                     else_edge
@@ -522,7 +530,13 @@ impl<'a, H: SemanticHost> Runtime<'a, H> {
                             values: Vec::new(),
                         }))
                 } else {
-                    self.target(*target, then_edges, *unresolved)?
+                    self.target(
+                        *target,
+                        then_edges,
+                        *unresolved,
+                        invalid_targets,
+                        *invalid_fallback,
+                    )?
                 }
             }
         };
@@ -533,6 +547,8 @@ impl<'a, H: SemanticHost> Runtime<'a, H> {
         target: EntityId,
         edges: &[EntityId],
         unresolved: bool,
+        invalid_targets: &[U256],
+        invalid_fallback: bool,
     ) -> Result<Choice, ExecutionError> {
         let value = self.value(target)?;
         for id in edges {
@@ -549,13 +565,17 @@ impl<'a, H: SemanticHost> Runtime<'a, H> {
                 return Ok(Choice::Edge(*id));
             }
         }
-        Ok(Choice::End(if unresolved {
-            ExecutionOutcome::PartialJump {
-                target: Some(value),
-            }
-        } else {
-            fault("invalid jump destination")
-        }))
+        Ok(Choice::End(
+            if invalid_fallback || invalid_targets.contains(&value) {
+                fault("invalid jump destination")
+            } else if unresolved {
+                ExecutionOutcome::PartialJump {
+                    target: Some(value),
+                }
+            } else {
+                fault("invalid jump destination")
+            },
+        ))
     }
     fn syntax(&mut self, node: &StructuredNode) -> Result<Flow, ExecutionError> {
         match &node.kind {

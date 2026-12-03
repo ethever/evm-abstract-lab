@@ -96,7 +96,7 @@ def run(context):
             expect(status).to_contain_text("Artifact: " + baseline["id"])
             canvas.screenshot(path=str(context.output / "rejected-result-keeps-artifact.png"))
             page.unroute_all(behavior="wait")
-            unknown, _ = submit(context, page, canvas, "5f3556", "unresolved-local-jump")
+            unknown, _ = submit(context, page, canvas, "5f35565b00", "unresolved-local-jump")
             assert unknown["completion"] == "partial", unknown["diagnostics"]
             assert any(diagnostic["code"] == "unknown_jump" for diagnostic in unknown["diagnostics"])
             current = next(item for item in unknown["stages"] if item["id"] == unknown["current_stage"])

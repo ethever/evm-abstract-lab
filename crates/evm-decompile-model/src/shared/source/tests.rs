@@ -444,12 +444,14 @@ fn forbidden_raw_operations_cannot_hide_behind_an_effect_free_envelope() {
             edges: vec![id(30)],
             unresolved: false,
             invalid_targets: vec![U256::from(99)],
+            invalid_fallback: false,
         },
         T::Jump {
             target: id(1),
             edges: vec![],
             unresolved: false,
             invalid_targets: vec![],
+            invalid_fallback: false,
         },
         T::Branch {
             condition: id(1),
@@ -458,6 +460,7 @@ fn forbidden_raw_operations_cannot_hide_behind_an_effect_free_envelope() {
             else_edge: None,
             unresolved: false,
             invalid_targets: vec![],
+            invalid_fallback: false,
         },
         T::Branch {
             condition: id(1),
@@ -466,6 +469,7 @@ fn forbidden_raw_operations_cannot_hide_behind_an_effect_free_envelope() {
             else_edge: Some(id(30)),
             unresolved: false,
             invalid_targets: vec![],
+            invalid_fallback: false,
         },
     ] {
         let mut ir = loop_source();

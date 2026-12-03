@@ -108,18 +108,23 @@ fn export_scoped(artifact: &Artifact, max_work: u64, observer: impl FnMut(u64)) 
         return index.finish(out);
     }
     for stage in &artifact.stages {
-        let records = stage.ir.lifted.as_ref().map_or(1, |program| {
-            program
-                .reverts
-                .len()
-                .saturating_add(program.procedures.len())
-                .saturating_add(if artifact.schema_version == 2 {
-                    program.controls.len()
-                } else {
-                    0
-                })
-                .saturating_add(1)
-        });
+        let records = stage
+            .ir
+            .lifted
+            .as_ref()
+            .map_or(1, |program| {
+                program
+                    .reverts
+                    .len()
+                    .saturating_add(program.procedures.len())
+                    .saturating_add(if artifact.schema_version == 2 {
+                        program.controls.len()
+                    } else {
+                        0
+                    })
+                    .saturating_add(1)
+            })
+            .saturating_add(stage.ir.blocks.len());
         if !index.pay(records) {
             return index.finish(out);
         }
@@ -835,14 +840,24 @@ fn syntax(
             }
         }
         StructuredKind::PartialExit { block } => {
-            indent(out, depth);
-            if let Some(target) = ir.lifted_block(*block).and_then(|b| b.target) {
-                let _ = writeln!(
-                    out,
-                    "partial_indirect_exit({});",
-                    ir.high_expression(target)
-                );
+            if let Some(b) = ir.block(*block) {
+                match &b.terminator {
+                    Terminator::Jump {
+                        target,
+                        edges,
+                        unresolved,
+                        ..
+                    } => jump_control(out, b, *target, (edges, *unresolved), ir, depth, None),
+                    Terminator::Branch {
+                        target,
+                        then_edges,
+                        unresolved,
+                        ..
+                    } => jump_control(out, b, *target, (then_edges, *unresolved), ir, depth, None),
+                    _ => control(out, b, ir, depth, None),
+                }
             } else {
+                indent(out, depth);
                 let _ = writeln!(out, "partial_indirect_exit(b{});", block.0);
             }
         }
@@ -852,11 +867,12 @@ fn syntax(
             unresolved,
         } => {
             indent(out, depth);
-            if let Some(target) = ir.lifted_block(*block).and_then(|b| b.target) {
-                let _ = writeln!(out, "match {} {{", ir.high_expression(target));
-            } else {
-                let _ = writeln!(out, "match jump_target(b{}) {{", block.0);
-            }
+            let value = ir
+                .lifted_block(*block)
+                .and_then(|b| b.target)
+                .map(|target| ir.high_expression(target))
+                .unwrap_or_else(|| format!("jump_target(b{})", block.0));
+            let _ = writeln!(out, "match {value} {{");
             for a in arms {
                 if !ir.pay(1) {
                     break;
@@ -866,6 +882,9 @@ fn syntax(
                 syntax(out, &a.body, ir, depth + 2);
                 indent(out, depth + 1);
                 out.push_str("}\n");
+            }
+            if *unresolved && let Some(b) = ir.block(*block) {
+                invalid_jump_cases(out, b, &value, ir, depth + 1);
             }
             indent(out, depth + 1);
             let _ = writeln!(
@@ -1022,7 +1041,7 @@ fn jump_control(
 ) {
     let (edges, unresolved) = jump;
     if ir.lifted.is_some() && edges.len() == 1 && !unresolved {
-        let invalid = matches!(&block.terminator, Terminator::Jump { invalid_targets, .. } | Terminator::Branch { invalid_targets, .. } if !invalid_targets.is_empty());
+        let invalid = block.terminator.has_invalid_jump();
         if !invalid {
             edge_control(out, edges[0], ir, depth, dispatch);
             return;
@@ -1034,7 +1053,16 @@ fn jump_control(
         .and_then(|b| b.target)
         .map(|id| ir.high_expression(id))
         .unwrap_or_else(|| expression(ir, target));
-    if edges.is_empty() {
+    let invalid_targets = match &block.terminator {
+        Terminator::Jump {
+            invalid_targets, ..
+        }
+        | Terminator::Branch {
+            invalid_targets, ..
+        } => invalid_targets.as_slice(),
+        _ => &[],
+    };
+    if edges.is_empty() && (!unresolved || invalid_targets.is_empty()) {
         let _ = writeln!(
             out,
             "{}({value});",
@@ -1061,6 +1089,9 @@ fn jump_control(
             out.push_str("}\n");
         }
     }
+    if unresolved {
+        invalid_jump_cases(out, block, &value, ir, depth + 1);
+    }
     indent(out, depth + 1);
     let _ = writeln!(
         out,
@@ -1073,6 +1104,31 @@ fn jump_control(
     );
     indent(out, depth);
     out.push_str("}\n");
+}
+
+fn invalid_jump_cases(
+    out: &mut String,
+    block: &Block,
+    value: &str,
+    ir: &mut RenderIndex<'_, impl FnMut(u64)>,
+    depth: usize,
+) {
+    let invalid_targets = match &block.terminator {
+        Terminator::Jump {
+            invalid_targets, ..
+        }
+        | Terminator::Branch {
+            invalid_targets, ..
+        } => invalid_targets,
+        _ => return,
+    };
+    for target in invalid_targets {
+        if !ir.pay(1) {
+            return;
+        }
+        indent(out, depth);
+        let _ = writeln!(out, "{target:#x} => invalid_jump({value});");
+    }
 }
 
 fn control(

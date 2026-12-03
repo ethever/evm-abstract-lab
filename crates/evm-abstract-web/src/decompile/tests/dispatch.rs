@@ -17,6 +17,7 @@ fn fixture_dispatch() -> Artifact {
         else_edge: Some(EntityId(10)),
         unresolved: false,
         invalid_targets: vec![],
+        invalid_fallback: false,
     };
     ir.blocks[1].terminator = Terminator::Branch {
         condition: EntityId(3),
@@ -25,6 +26,7 @@ fn fixture_dispatch() -> Artifact {
         else_edge: Some(EntityId(12)),
         unresolved: false,
         invalid_targets: vec![],
+        invalid_fallback: false,
     };
     ir.blocks[2].parameters = vec![EntityId(60)];
     ir.values.push(Value {

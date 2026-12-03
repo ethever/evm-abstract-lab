@@ -331,7 +331,7 @@ fn high_rows_keep_effects_live_words_and_control_in_branches_loops_and_dispatche
 #[test]
 fn dependency_visibility_preserves_unknown_invalid_and_fault_boundaries() {
     for (bytecode, required) in [
-        ("5f3560010156", "unresolved_target (partial)"),
+        ("5f35600101565b00", "unresolved_target (partial)"),
         ("5f3560ff57", "exceptional_invalid_target"),
         ("602a5f5255", "not completed"),
     ] {

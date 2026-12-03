@@ -2,6 +2,7 @@
 use super::*;
 use crate::{Block, Cancellation, Config, Edge, EdgeKind, Fork, Input};
 mod loops;
+mod postdom;
 fn id(n: u64) -> EntityId {
     EntityId(n)
 }
@@ -27,6 +28,7 @@ fn fixture(open: bool, cycle: bool) -> Ir {
                     else_edge: Some(id(102)),
                     unresolved: false,
                     invalid_targets: vec![],
+                    invalid_fallback: false,
                 },
             ),
             block(
@@ -39,6 +41,7 @@ fn fixture(open: bool, cycle: bool) -> Ir {
                         edges: vec![id(103)],
                         unresolved: false,
                         invalid_targets: vec![],
+                        invalid_fallback: false,
                     }
                 } else {
                     Terminator::Exit {

@@ -159,7 +159,7 @@ fn recovered_baseline_and_partial_ssa_keep_real_operands() {
     assert!(exported.text.contains("evm.sstore(0x0, v"));
     assert!(!exported.text.contains("unrecovered"));
     let partial = decompile(
-        &Input::new(vec![0x5f, 0x35, 0x56], Fork::Osaka),
+        &Input::new(vec![0x5f, 0x35, 0x56, 0x5b, 0x00], Fork::Osaka),
         &Config::default(),
     );
     assert_eq!(partial.completion, Completion::Partial);

@@ -1,5 +1,5 @@
 //! Certification checks the typed semantic projection against its raw witness.
-use super::{Kind, Projection, project, remap_program};
+use super::{Kind, Projection, project_with_source_facts, remap_program};
 use crate::{Cancellation, ValidationCheck};
 use crate::{EntityId, Ir};
 
@@ -18,7 +18,16 @@ pub(crate) fn certify(ir: &Ir, cancel: &Cancellation) -> ValidationCheck {
     if let Err(error) = program.validate() {
         return fail(error.to_string());
     }
-    if super::payloads::verify(ir, program, &mut |_| !cancel.is_cancelled()) != Some(true) {
+    let Some(facts) = super::payloads::SourceFacts::new(ir, &mut |_| !cancel.is_cancelled()) else {
+        return fail("source-memory relation replay cancelled or refused".to_owned());
+    };
+    if super::payloads::verify_with_source_facts(
+        ir,
+        program,
+        &mut |_| !cancel.is_cancelled(),
+        Some(&facts),
+    ) != Some(true)
+    {
         return fail(
             "code/memory payload, byte replay or lazy construction certificate failed".to_owned(),
         );
@@ -34,7 +43,8 @@ pub(crate) fn certify(ir: &Ir, cancel: &Cancellation) -> ValidationCheck {
     // normal form and joint parameter/edge projection, not an independent proof
     // of the rewrite algebra. Rule equivalences and differential high-expression
     // tests supply that separate semantic evidence.
-    let Some(expected) = project(ir, |_| !cancel.is_cancelled()) else {
+    let Some(expected) = project_with_source_facts(ir, |_| !cancel.is_cancelled(), Some(&facts))
+    else {
         return fail(
             "projection certification cancelled or witness operands unavailable".to_owned(),
         );

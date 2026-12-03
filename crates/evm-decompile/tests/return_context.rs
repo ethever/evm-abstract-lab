@@ -187,6 +187,7 @@ fn singleton_returns(stage: &Stage, blocks: &[&Block]) {
             edges,
             unresolved: false,
             invalid_targets,
+            invalid_fallback: false,
         } = &block.terminator
         else {
             panic!(
@@ -909,6 +910,7 @@ fn untagged_return_witnesses_survive_unknown_before_first_helper_evaluation() {
                 edges,
                 unresolved: true,
                 invalid_targets,
+                invalid_fallback: false,
             } = &block.terminator
             else {
                 panic!("missing unknown return: {:?}", block.terminator);
@@ -978,7 +980,9 @@ fn unknown_first_fixture(
     match construction {
         ReturnConstruction::Literal => {}
         ReturnConstruction::Add => {
-            a.op(0x5f);
+            // x-x is exact to the shared algebra but is not a decoded-local
+            // code constant, so this remains the untagged witness control.
+            a.op(0x36).op(0x80).op(0x03);
             producer_pc = a.bytes.len();
             a.op(0x01);
         }

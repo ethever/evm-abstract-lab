@@ -112,7 +112,7 @@ fn all_option_combinations_keep_exact_semantic_rows_effect_order_and_empty_else_
 fn default_structure_visibility_preserves_fault_comments_partial_and_invalid_boundaries() {
     for (bytecode, required) in [
         ("602a5f5255", "not completed"),
-        ("5f3560010156", "unresolved_target (partial)"),
+        ("5f35600101565b00", "unresolved_target (partial)"),
         ("5f3560ff57", "exceptional_invalid_target"),
     ] {
         let artifact = artifact(bytecode);

@@ -775,6 +775,35 @@ impl<'a, 'ledger, 'policy, D: EvmNumericAlgebra> Engine<'a, 'ledger, 'policy, D>
 
     fn inverse(&mut self, expression: &ExprId) -> LocalResult<()> {
         let result = self.known(expression)?;
+        if let ExprKind::Operation {
+            opcode: opcode::BYTE,
+            args,
+        } = expression.kind()
+        {
+            if result
+                .singleton()
+                .is_some_and(|word| word > U256::from(255))
+            {
+                return Err(Stop::Bottom);
+            }
+            // EVM BYTE zero-extends every index outside [0,31]. A nonzero
+            // observation therefore bounds the index, without fixing the word
+            // or assuming that a zero observation used an in-range index.
+            if !result.may_be_zero() {
+                let construction = crate::domain::SummaryConstruction::UnsignedRange {
+                    lower: U256::ZERO,
+                    upper: U256::from(31),
+                };
+                self.work.prepay(
+                    self.domain
+                        .numeric_algebra()
+                        .summary_construction_work(construction),
+                )?;
+                let bounds = D::Element::unsigned_range(U256::ZERO, U256::from(31))
+                    .expect("ordered BYTE index range");
+                self.learn(&args[0], &bounds)?;
+            }
+        }
         if let ExprKind::Ite {
             condition,
             then_value,

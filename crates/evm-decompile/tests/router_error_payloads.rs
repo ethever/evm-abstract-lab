@@ -714,6 +714,7 @@ fn router_hybrid_guards_cover_certified_sites_and_preserve_explicit_source_nesti
                 else_edge: Some(other),
                 unresolved: false,
                 invalid_targets,
+                invalid_fallback: false,
                 ..
             } = &block.terminator
         {

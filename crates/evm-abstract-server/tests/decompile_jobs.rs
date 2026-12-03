@@ -153,7 +153,7 @@ fn unresolved_local_jump_publishes_an_inspectable_incomplete_artifact() {
     })
     .unwrap();
     let request = DecompileRequest {
-        bytecode: "5f3556".into(),
+        bytecode: "5f35565b00".into(),
         ..DecompileRequest::default()
     };
     let task = pool.submit_decompile(request).unwrap();

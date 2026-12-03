@@ -220,6 +220,7 @@ impl<'a> GuardSources<'a> {
                 else_edge: Some(other),
                 unresolved: false,
                 invalid_targets,
+                invalid_fallback: false,
                 ..
             } = &branch.terminator
             else {

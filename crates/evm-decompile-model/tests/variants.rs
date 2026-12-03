@@ -101,6 +101,7 @@ fn terminator_named_payloads_keep_shape_and_require_nullable_else_edge() {
             edges: vec![EntityId(2)],
             unresolved: true,
             invalid_targets: vec![U256::from(9)],
+            invalid_fallback: false,
         },
         json!({"jump":{"target":"1","edges":["2"],"unresolved":true,"invalid_targets":["0x9"]}}),
         &["target", "edges", "unresolved", "invalid_targets"],
@@ -114,6 +115,7 @@ fn terminator_named_payloads_keep_shape_and_require_nullable_else_edge() {
                 else_edge,
                 unresolved: true,
                 invalid_targets: vec![],
+                invalid_fallback: false,
             },
             json!({"branch":{"condition":"1","target":"2","then_edges":[],"else_edge":else_edge,"unresolved":true,"invalid_targets":[]}}),
             &[
@@ -141,6 +143,51 @@ fn terminator_named_payloads_keep_shape_and_require_nullable_else_edge() {
         json!({"trap":{"reason":"halt"}}),
         &["reason"],
     );
+}
+
+#[test]
+fn invalid_target_fallback_roundtrips_and_legacy_payloads_default_to_false() {
+    for term in [
+        Terminator::Jump {
+            target: EntityId(1),
+            edges: Vec::new(),
+            unresolved: false,
+            invalid_targets: Vec::new(),
+            invalid_fallback: true,
+        },
+        Terminator::Branch {
+            condition: EntityId(2),
+            target: EntityId(1),
+            then_edges: Vec::new(),
+            else_edge: None,
+            unresolved: false,
+            invalid_targets: Vec::new(),
+            invalid_fallback: true,
+        },
+    ] {
+        let wire = serde_json::to_value(&term).unwrap();
+        roundtrip(&term, wire.clone());
+        assert!(term.has_invalid_jump());
+        let tag = wire.as_object().unwrap().keys().next().unwrap();
+        assert_eq!(wire[tag]["invalid_fallback"], json!(true));
+        let mut legacy = wire.clone();
+        legacy[tag]
+            .as_object_mut()
+            .unwrap()
+            .remove("invalid_fallback");
+        let restored: Terminator = decode(&legacy).unwrap();
+        assert!(!restored.has_invalid_jump());
+        assert_eq!(serde_json::to_value(restored).unwrap(), legacy);
+        for bad in [Value::Null, json!("true"), json!([])] {
+            let mut invalid = wire.clone();
+            invalid[tag]["invalid_fallback"] = bad;
+            assert!(decode::<Terminator>(&invalid).is_err());
+        }
+        let payload = serde_json::to_string(&wire[tag]).unwrap();
+        let duplicate_payload = format!("{{\"invalid_fallback\":true,{}", &payload[1..]);
+        let duplicate = format!("{{{tag:?}:{duplicate_payload}}}");
+        assert!(serde_json::from_str::<Terminator>(&duplicate).is_err());
+    }
 }
 
 #[test]

@@ -449,6 +449,42 @@ fn export_requires_consistent_execution_premises_before_publishing_semantic_code
 }
 
 #[test]
+fn export_quotes_all_retained_blocks_before_checking_jump_fallback_admission() {
+    let original = decompile(&Input::new(vec![0], Fork::Osaka), &Config::default());
+    for schema in [12, 13] {
+        let mut artifact = original.clone();
+        artifact.schema_version = schema;
+        let template = artifact.stages[0].ir.blocks[0].clone();
+        artifact.stages[0].ir.blocks = vec![template; 4096];
+        artifact.stages[0].ir.blocks.last_mut().unwrap().terminator = crate::Terminator::Jump {
+            target: EntityId(0),
+            edges: Vec::new(),
+            unresolved: true,
+            invalid_targets: Vec::new(),
+            invalid_fallback: true,
+        };
+        let initial = u64::try_from(artifact.stages.len()).unwrap();
+        let output =
+            export_text_with_observer(&artifact, &Cancellation::default(), initial + 4096, |_| {});
+        assert_eq!(output.status, TextExportStatus::Limited);
+        assert_eq!(output.work, initial);
+        assert!(
+            !output
+                .text
+                .contains("invalid artifact schema or execution scope"),
+            "admission must not precede the block-scan quote"
+        );
+        let admitted = export_text(&artifact, &Cancellation::default());
+        assert_eq!(admitted.status, TextExportStatus::Limited);
+        assert!(
+            admitted
+                .text
+                .contains("invalid artifact schema or execution scope")
+        );
+    }
+}
+
+#[test]
 fn export_scope_admission_is_paid_and_cancellation_takes_priority_over_invalid_metadata() {
     let mut artifact = decompile(&Input::new(vec![0x00], Fork::Osaka), &Config::default());
     artifact.stages[0].ir.execution_domain = crate::ExecutionDomain::EthereumTransactions;

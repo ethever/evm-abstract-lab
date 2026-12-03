@@ -201,6 +201,7 @@ impl Graph {
             edges: vec![edge],
             unresolved: false,
             invalid_targets: Vec::new(),
+            invalid_fallback: false,
         };
     }
     fn branch(&mut self, from: usize, left: usize, right: usize) {
@@ -215,6 +216,7 @@ impl Graph {
             else_edge: Some(b),
             unresolved: false,
             invalid_targets: Vec::new(),
+            invalid_fallback: false,
         };
     }
     fn op_mut(&mut self, id: EntityId) -> &mut Operation {

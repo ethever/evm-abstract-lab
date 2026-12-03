@@ -21,6 +21,7 @@ pub use analysis_control::Cancellation;
 pub use evm_bytecode::Fork;
 pub use evm_decompile_model::*;
 pub use execute::*;
+pub use recover::propose_code_selectors;
 pub use render::{
     TextExport, TextExportStatus, export_text, export_text_with_observer, render_text,
     render_text_with_cancel, render_text_with_observer,
