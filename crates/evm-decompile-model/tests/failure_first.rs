@@ -56,6 +56,7 @@ fn fixture(failure_nonzero: bool, suffix: bool) -> Ir {
                     else_edge: Some(id(201)),
                     unresolved: false,
                     invalid_targets: vec![],
+                    invalid_fallback: false,
                 },
                 &[0x54, 0x57],
             ),
@@ -674,6 +675,7 @@ fn normal_unknown_and_loop_exits_are_not_finite_failure_evidence() {
             edges: vec![],
             unresolved: true,
             invalid_targets: vec![],
+            invalid_fallback: false,
         },
     ] {
         let mut ir = fixture(false, true);
@@ -864,6 +866,7 @@ fn a_true_partial_successor_cannot_be_closed_by_a_later_lexical_stop() {
                 edges: vec![],
                 unresolved: true,
                 invalid_targets: vec![],
+                invalid_fallback: false,
             }
         };
         ir.blocks.push(partial);

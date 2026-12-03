@@ -2,6 +2,7 @@
 use crate::transform::reachable;
 use crate::{EntityId, ExitKind, Ir, Progress, Terminator, artifact::Builder};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+mod postdom;
 mod region;
 pub(super) use region::{NormalRegion, RegionScope};
 #[cfg(test)]
@@ -64,6 +65,7 @@ impl Facts {
                 Terminator::Jump {
                     edges,
                     unresolved: false,
+                    invalid_fallback: false,
                     invalid_targets,
                     ..
                 } => !edges.is_empty() && invalid_targets.is_empty(),
@@ -71,6 +73,7 @@ impl Facts {
                     then_edges,
                     else_edge: Some(_),
                     unresolved: false,
+                    invalid_fallback: false,
                     invalid_targets,
                     ..
                 } => !then_edges.is_empty() && invalid_targets.is_empty(),
@@ -498,77 +501,7 @@ pub(super) fn postdominators(
     ir: &Ir,
     owner: &mut Builder<impl FnMut(Progress)>,
 ) -> Option<BTreeMap<EntityId, BTreeSet<EntityId>>> {
-    if !owner.pay(
-        ir.blocks
-            .len()
-            .saturating_mul(ir.blocks.len())
-            .saturating_mul(16),
-    ) {
-        return None;
-    }
-    let exit = EntityId(0);
-    let mut all: BTreeSet<_> = ir.blocks.iter().map(|b| b.id).collect();
-    all.insert(exit);
-    let mut post: BTreeMap<_, _> = all
-        .iter()
-        .map(|id| {
-            (
-                *id,
-                if *id == exit {
-                    BTreeSet::from([exit])
-                } else {
-                    all.clone()
-                },
-            )
-        })
-        .collect();
-    loop {
-        if !owner.pay(
-            all.len()
-                .saturating_mul(all.len().saturating_add(ir.edges.len()))
-                .saturating_add(1),
-        ) {
-            return None;
-        }
-        let mut changed = false;
-        for b in &ir.blocks {
-            let mut successors: Vec<_> = b
-                .terminator
-                .edges()
-                .iter()
-                .filter_map(|id| ir.edge(*id).map(|e| e.to))
-                .collect();
-            let exceptional = match &b.terminator {
-                Terminator::Jump {
-                    unresolved,
-                    invalid_targets,
-                    ..
-                } => *unresolved || !invalid_targets.is_empty(),
-                Terminator::Branch {
-                    unresolved,
-                    invalid_targets,
-                    else_edge,
-                    ..
-                } => *unresolved || !invalid_targets.is_empty() || else_edge.is_none(),
-                _ => false,
-            };
-            if successors.is_empty() || exceptional {
-                successors.push(exit);
-            }
-            let mut next = post[&successors[0]].clone();
-            for id in successors.iter().skip(1) {
-                next = next.intersection(&post[id]).copied().collect();
-            }
-            next.insert(b.id);
-            if post[&b.id] != next {
-                post.insert(b.id, next);
-                changed = true;
-            }
-        }
-        if !changed {
-            return Some(post);
-        }
-    }
+    postdom::solve(ir, owner).map(|(post, _)| post)
 }
 pub(super) fn distances(ir: &Ir, start: EntityId) -> BTreeMap<EntityId, usize> {
     let mut dist = BTreeMap::from([(start, 0)]);

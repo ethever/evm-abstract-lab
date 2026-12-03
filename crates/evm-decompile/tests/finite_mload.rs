@@ -230,22 +230,49 @@ fn eight_address_table_recovers_all_four_destinations_and_each_concrete_dispatch
 }
 
 #[test]
-fn any_unknown_or_overwritten_candidate_keeps_the_entire_dispatch_unresolved() {
-    for mutation in [Mutation::UnknownWord, Mutation::Overlap] {
-        let input = table(Some(7), mutation, 1);
-        let artifact = decompile(&input, &Config::default());
-        validated(&artifact);
-        assert_eq!(artifact.completion, Completion::Partial);
-        assert_eq!(*facts(&artifact, 0x51)[0], ValueFact::Unknown);
-        assert!(
-            jumps(&artifact)
-                .iter()
-                .all(|(edges, unresolved, _)| *unresolved && edges.is_empty())
-        );
-        let target = *targets(&input).first().unwrap();
-        for index in [0, 7] {
-            unresolved_prefix(&input, &artifact, &[U256::from(index), target]);
-        }
+fn an_unknown_word_keeps_the_entire_dispatch_unresolved() {
+    let input = table(Some(7), Mutation::UnknownWord, 1);
+    let artifact = decompile(&input, &Config::default());
+    validated(&artifact);
+    assert_eq!(artifact.completion, Completion::Partial);
+    assert_eq!(*facts(&artifact, 0x51)[0], ValueFact::Unknown);
+    assert!(
+        jumps(&artifact)
+            .iter()
+            .all(|(edges, unresolved, _)| *unresolved && edges.is_empty())
+    );
+    let target = *targets(&input).first().unwrap();
+    for index in [0, 7] {
+        unresolved_prefix(&input, &artifact, &[U256::from(index), target]);
+    }
+}
+
+#[test]
+fn a_constant_overlapping_byte_write_recovers_the_changed_invalid_word() {
+    let input = table(Some(7), Mutation::Overlap, 1);
+    let artifact = decompile(&input, &Config::default());
+    validated(&artifact);
+    assert_eq!(artifact.completion, Completion::Complete);
+    let mut expected = targets(&input);
+    let last = expected.pop_last().unwrap();
+    let changed = last & !U256::from(255);
+    expected.insert(changed);
+    assert_eq!(constants(facts(&artifact, 0x51)[0]), expected);
+    assert!(
+        jumps(&artifact)
+            .iter()
+            .all(|(edges, unresolved, invalid)| !unresolved
+                && edges.len() == 3
+                && *invalid == [changed])
+    );
+    for index in 0..8 {
+        let (outcome, _) = differential(&input, &artifact, host(&input, &[U256::from(index)]));
+        let outcome = outcome.unwrap().outcome;
+        assert!(if index == 7 {
+            matches!(outcome, ExecutionOutcome::Exceptional { .. })
+        } else {
+            matches!(outcome, ExecutionOutcome::Exit { .. })
+        });
     }
 }
 
@@ -451,7 +478,7 @@ fn joining_nonfinite_words_retains_their_common_byte_bound() {
 }
 
 #[test]
-fn unaligned_exact_words_work_but_shifted_overlapping_reads_remain_unknown() {
+fn unaligned_and_shifted_overlapping_constant_words_follow_evm_byte_order() {
     for exact in [true, false] {
         let mut a = Asm::default();
         let base = if exact { 0x81 } else { 0x80 };
@@ -482,7 +509,10 @@ fn unaligned_exact_words_work_but_shifted_overlapping_reads_remain_unknown() {
                 BTreeSet::from([U256::from(11), U256::from(22)])
             );
         } else {
-            assert_eq!(*facts(&artifact, 0x51)[0], ValueFact::Unknown);
+            assert_eq!(
+                constants(facts(&artifact, 0x51)[0]),
+                BTreeSet::from([U256::from(11 << 8), U256::from(22 << 8)])
+            );
         }
         for selected in [0, 1] {
             let _ = differential(&input, &artifact, host(&input, &[U256::from(selected)]));

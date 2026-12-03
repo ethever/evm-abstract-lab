@@ -38,7 +38,11 @@ pub(super) struct Bounds {
     ranges: Vec<Span>,
     // Ordinary mathematical left <= coefficient * right + intercept.
     pairs: BTreeMap<Key, U256>,
+    // Ordinary mathematical left + coefficient * right <= intercept.
+    sums: BTreeMap<Key, U256>,
     predicates: BTreeMap<EntityId, Comparison>,
+    // ISZERO chains describe a test of one SSA value in this block execution.
+    zero_tests: BTreeMap<EntityId, (EntityId, bool)>,
     inputs: BTreeMap<InputIdentity, Span>,
 }
 impl Bounds {
@@ -47,12 +51,15 @@ impl Bounds {
             .len()
             .saturating_mul(2)
             .saturating_add(self.pairs.len().saturating_mul(5))
+            .saturating_add(self.sums.len().saturating_mul(5))
             .saturating_add(self.predicates.len().saturating_mul(20))
+            .saturating_add(self.zero_tests.len().saturating_mul(4))
             .saturating_add(self.inputs.len().saturating_mul(8))
             .saturating_add(1)
     }
     pub(super) fn forget_predicates(&mut self) {
         self.predicates.clear();
+        self.zero_tests.clear();
     }
     fn span(&self, stack: &[Cell], slot: usize) -> Span {
         self.ranges
@@ -75,6 +82,26 @@ impl Bounds {
         key.2
             .checked_mul(right)
             .map_or(U256::ZERO, |product| left.saturating_sub(product))
+    }
+    fn insert_sum(&mut self, key: Key, intercept: U256) {
+        if key.0 != key.1 && key.2 != U256::ZERO {
+            self.sums
+                .entry(key)
+                .and_modify(|old| *old = (*old).min(intercept))
+                .or_insert(intercept);
+        }
+    }
+    fn numeric_sum(&self, stack: &[Cell], key: Key) -> Option<U256> {
+        self.span(stack, key.1)
+            .high
+            .checked_mul(key.2)
+            .and_then(|right| self.span(stack, key.0).high.checked_add(right))
+    }
+    fn implied_sum(&self, stack: &[Cell], key: Key) -> Option<U256> {
+        self.sums
+            .get(&key)
+            .copied()
+            .or_else(|| self.numeric_sum(stack, key))
     }
     fn implied(&self, stack: &[Cell], key: Key) -> U256 {
         self.pairs
@@ -145,6 +172,23 @@ impl Bounds {
             }
             result.insert(*key, intercept);
         }
+        for key in old.sums.keys().chain(new.sums.keys()) {
+            let previous = old.sums.get(key).copied();
+            if widen && previous.is_none() {
+                continue;
+            }
+            let Some((a, b)) = old
+                .implied_sum(old_stack, *key)
+                .zip(new.implied_sum(new_stack, *key))
+            else {
+                continue;
+            };
+            let intercept = a.max(b);
+            if widen && previous.is_some_and(|before| intercept > before) {
+                continue;
+            }
+            result.insert_sum(*key, intercept);
+        }
         if discover && !widen {
             // A stride is only a candidate coefficient. Admission below proves
             // the inequality from the actual joined input bounds, independently
@@ -182,6 +226,24 @@ impl Bounds {
                     // One coefficient of initial slack survives C advancing
                     // before P, without requiring a signed intercept carrier.
                     result.insert((left, right, stride), needed.max(stride));
+                    let before_left = old.span(old_stack, left);
+                    let after_left = new.span(new_stack, left);
+                    let before_right = old.span(old_stack, right);
+                    let after_right = new.span(new_stack, right);
+                    // Opposite movement only chooses which optional relation
+                    // to discover. Each incoming state independently proves
+                    // its bound before the two alternatives are joined.
+                    let countdown = after_left.low >= before_left.low
+                        && after_left.high > before_left.high
+                        && after_right.low < before_right.low
+                        && after_right.high <= before_right.high;
+                    if countdown
+                        && let Some((before, after)) = old
+                            .implied_sum(old_stack, (left, right, stride))
+                            .zip(new.implied_sum(new_stack, (left, right, stride)))
+                    {
+                        result.insert_sum((left, right, stride), before.max(after));
+                    }
                 }
             }
         }
@@ -197,6 +259,15 @@ impl Bounds {
             }
             if right == slot {
                 self.insert((left, next, a), b);
+            }
+        }
+        let old = self.sums.clone();
+        for ((left, right, a), b) in old {
+            if left == slot {
+                self.insert_sum((next, right, a), b);
+            }
+            if right == slot {
+                self.insert_sum((left, next, a), b);
             }
         }
     }
@@ -215,6 +286,10 @@ impl Bounds {
             .into_iter()
             .map(|((l, r, a), b)| ((rename(l), rename(r), a), b))
             .collect();
+        self.sums = std::mem::take(&mut self.sums)
+            .into_iter()
+            .map(|((l, r, a), b)| ((rename(l), rename(r), a), b))
+            .collect();
     }
     fn step(
         &mut self,
@@ -226,9 +301,15 @@ impl Bounds {
         let before = self.ranges.len();
         let retained = before - args.len();
         let old = std::mem::take(&mut self.pairs);
+        let old_sums = std::mem::take(&mut self.sums);
         for (&(left, right, a), &b) in &old {
             if left < retained && right < retained {
                 self.insert((left, right, a), b);
+            }
+        }
+        for (&(left, right, a), &b) in &old_sums {
+            if left < retained && right < retained {
+                self.insert_sum((left, right, a), b);
             }
         }
         let mut range = output.map(|v| Span::of(&v.abstract_value));
@@ -275,7 +356,57 @@ impl Bounds {
                 }
             }
         }
+        if matches!(opcode, 0x01 | 0x03) && output.is_some() {
+            for variable in 0..2 {
+                // Only x-k retains a positive coefficient in the output.
+                if opcode == 0x03 && variable != 0 {
+                    continue;
+                }
+                let Some(delta) = singletons[1 - variable] else {
+                    continue;
+                };
+                let slot = before - 1 - variable;
+                let span = self.ranges[slot];
+                let ordinary = if opcode == 0x01 {
+                    span.high.checked_add(delta).is_some()
+                } else {
+                    span.low >= delta
+                };
+                if !ordinary {
+                    continue;
+                }
+                for (&(left, right, a), &b) in &old_sums {
+                    let replaced = if left == slot && right < retained {
+                        Some(((retained, right, a), delta))
+                    } else if right == slot && left < retained {
+                        a.checked_mul(delta)
+                            .map(|delta| ((left, retained, a), delta))
+                    } else {
+                        None
+                    };
+                    if let Some((key, delta)) = replaced {
+                        let next = if opcode == 0x01 {
+                            b.checked_add(delta)
+                        } else {
+                            b.checked_sub(delta)
+                        };
+                        if let Some(next) = next {
+                            self.insert_sum(key, next);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(output) = output {
+            if opcode == 0x15 {
+                let tested = args[0].value;
+                let (root, inverted) = self
+                    .zero_tests
+                    .get(&tested)
+                    .copied()
+                    .unwrap_or((tested, false));
+                self.zero_tests.insert(output.value, (root, !inverted));
+            }
             let predicate = match opcode {
                 0x10 | 0x11 => Some(Comparison {
                     opcode,
@@ -319,6 +450,38 @@ impl Bounds {
             .or_insert(range);
     }
     fn assume(&mut self, stack: &[Cell], condition: EntityId, nonzero: bool) {
+        let tested = self.zero_tests.get(&condition).copied();
+        // Truth determines the exact value of a Boolean. An induction
+        // relation also consumes a nonzero counter to justify a checked
+        // decrement. General word constraints use the existing comparisons
+        // and path relation machinery.
+        let mut induction = Vec::new();
+        if !self.sums.is_empty() {
+            induction.resize(stack.len(), false);
+            for &(left, right, _) in self.sums.keys() {
+                induction[left] = true;
+                induction[right] = true;
+            }
+        }
+        for (slot, (cell, span)) in stack.iter().zip(&mut self.ranges).enumerate() {
+            if span.high > U256::from(1) && !induction.get(slot).copied().unwrap_or(false) {
+                continue;
+            }
+            let truth = if cell.value == condition {
+                nonzero
+            } else if let Some((root, inverted)) = tested
+                && root == cell.value
+            {
+                nonzero != inverted
+            } else {
+                continue;
+            };
+            if truth {
+                span.low = span.low.max(U256::from(1));
+            } else {
+                span.high = U256::ZERO;
+            }
+        }
         let Some(p) = self.predicates.get(&condition).cloned() else {
             return;
         };

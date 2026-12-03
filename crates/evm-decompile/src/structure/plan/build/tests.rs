@@ -3,6 +3,26 @@ use super::*;
 use crate::{Cancellation, Config, Fork, Input, Phase, StageKind, decompile_with_progress};
 mod reasons;
 
+#[test]
+fn work_stack_admission_reports_a_limit_before_publishing_a_plan() {
+    let (input, ir) = source();
+    let mut owner = Builder::new(&input, &Config::default(), &Cancellation::new(), |_| {});
+    let dom = crate::transform::dominators(&ir, &mut owner).unwrap();
+    let facts = Facts::new(&ir, &dom, &mut owner).unwrap();
+    let mut planner = Planner::new(&ir, &facts, &mut owner, MAX_PLAN_SLOTS).unwrap();
+    assert!(
+        planner
+            .build_with_work_limit(ir.entry.unwrap(), None, None, 0, &BTreeSet::new(), 2)
+            .is_none()
+    );
+    assert_eq!(planner.owner.artifact.completion, Completion::Limited);
+    assert!(planner.owner.artifact.stages.is_empty());
+    assert!(planner.owner.artifact.diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == DiagnosticCode::Limit
+            && diagnostic.message.contains("work stack admission refused")
+    }));
+}
+
 fn source() -> (Input, Ir) {
     let bytes = evm_bytecode::parse_hex(
         "5f356100115760403561001d57610021565b60203561001d57610021565b5f5ffd5b60775f5500",
@@ -348,6 +368,7 @@ fn residual_with_suffix(open: bool) -> Ir {
         else_edge: Some(id(no)),
         unresolved: false,
         invalid_targets: vec![],
+        invalid_fallback: false,
     };
     let mut ir = Ir {
         entry: Some(id(1)),
@@ -359,6 +380,7 @@ fn residual_with_suffix(open: bool) -> Ir {
                     edges: vec![id(20), id(21)],
                     unresolved: false,
                     invalid_targets: vec![],
+                    invalid_fallback: false,
                 },
             ),
             block(2, branch(22, 23)),
@@ -491,6 +513,7 @@ fn automatic_profiles_choose_different_verified_forms_for_a_repeated_source_suff
                 edges: vec![id(10000), id(10001)],
                 unresolved: false,
                 invalid_targets: vec![],
+                invalid_fallback: false,
             },
             80 => Terminator::Exit {
                 kind: ExitKind::Stop,

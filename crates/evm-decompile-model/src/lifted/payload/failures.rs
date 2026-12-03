@@ -88,6 +88,7 @@ pub(in crate::lifted) fn check_failure_payloads(
                     edges,
                     unresolved: false,
                     invalid_targets,
+                    invalid_fallback: false,
                     ..
                 } => !edges.is_empty() && invalid_targets.is_empty(),
                 Terminator::Branch {
@@ -95,6 +96,7 @@ pub(in crate::lifted) fn check_failure_payloads(
                     else_edge: Some(_),
                     unresolved: false,
                     invalid_targets,
+                    invalid_fallback: false,
                     ..
                 } => !then_edges.is_empty() && invalid_targets.is_empty(),
                 _ => false,

@@ -7,9 +7,13 @@
 use crate::{EntityId, U256};
 use analysis_kernel::cost;
 use evm_domain::{EvmValue, NumericValue, relational::RelationState, symbolic::ExprId};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 mod memory;
+mod static_bytes;
 
 pub(super) type AbstractValue = EvmValue<NumericValue>;
 
@@ -19,6 +23,9 @@ pub(super) struct Cell {
     pub abstract_value: AbstractValue,
     // Only literal JUMPDEST addresses, independent of the numeric lattice.
     pub control: Option<usize>,
+    // Complete optional observations can exceed numeric capacity without
+    // changing it. Ordinary finite cells require no extra allocation.
+    pub cover: Option<Arc<[U256]>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,6 +61,9 @@ pub(super) struct Memory {
     zero: bool,
     written: Vec<(u64, u64)>,
     pub words: BTreeMap<Address, AbstractValue>,
+    bytes: static_bytes::StaticBytes,
+    // Active allocation is observable even when every touched byte is zero.
+    pub active_size: Option<U256>,
 }
 impl Memory {
     pub fn new() -> Self {
@@ -61,20 +71,29 @@ impl Memory {
             zero: true,
             written: Vec::new(),
             words: BTreeMap::new(),
+            bytes: static_bytes::StaticBytes::default(),
+            active_size: Some(U256::ZERO),
         }
     }
     pub fn clear(&mut self) {
         self.zero = false;
         self.written.clear();
         self.words.clear();
+        self.bytes.clear();
     }
     fn untouched(&self, address: &Address) -> bool {
+        address.offset().is_some_and(|offset| {
+            offset
+                .checked_add(32)
+                .is_some_and(|end| self.untouched_range(offset, end))
+        })
+    }
+    fn untouched_range(&self, start: u64, end: u64) -> bool {
+        self.zero && self.written.iter().all(|(a, b)| end <= *a || *b <= start)
+    }
+    pub fn zero_after(&self) -> Option<U256> {
         self.zero
-            && address.offset().is_some_and(|offset| {
-                offset
-                    .checked_add(32)
-                    .is_some_and(|end| self.written.iter().all(|(a, b)| end <= *a || *b <= offset))
-            })
+            .then(|| U256::from(self.written.last().map_or(0, |(_, end)| *end)))
     }
     pub fn read(&self, address: Option<&Address>) -> AbstractValue {
         // Every successful read of a pristine zero backing is zero, including
@@ -143,12 +162,17 @@ impl Memory {
                 if offset.checked_add(32).is_some_and(|old_end| old_end <= start || end <= offset))
         });
         if let Some((start, end)) = range {
+            self.bytes.invalidate(start, end);
             self.mark_written(start, end);
         } else {
             // A symbolic write may touch any concrete byte. Its exact word can
             // still be forwarded when the same trusted address is loaded.
             self.zero = false;
             self.written.clear();
+            self.bytes.clear();
+        }
+        if let (Some((start, end)), Some(value)) = (range, value.as_ref()) {
+            self.bytes.write_word(start, end, value);
         }
         if width == 32
             && let Some(value) = value
@@ -187,6 +211,10 @@ impl Memory {
             }
         }
         self.words = words;
+        self.bytes.merge(&other.bytes);
+        if self.active_size != other.active_size {
+            self.active_size = None;
+        }
         self.zero &= other.zero;
         if self.zero {
             for (start, end) in &other.written {
@@ -207,9 +235,13 @@ impl Memory {
             .saturating_add(keys.saturating_mul(ranges).saturating_mul(8))
             // Repeated ordered interval insertion is bounded quadratically.
             .saturating_add(ranges.saturating_mul(ranges).saturating_mul(8))
+            .saturating_add(self.bytes.merge_work(&other.bytes))
     }
     pub fn work_size(&self) -> usize {
-        map_work(&self.words).saturating_add(self.written.len().saturating_mul(4))
+        map_work(&self.words)
+            .saturating_add(self.written.len().saturating_mul(4))
+            .saturating_add(self.bytes.work_size())
+            .saturating_add(2)
     }
 }
 
@@ -271,6 +303,8 @@ fn map_work(map: &BTreeMap<Address, AbstractValue>) -> usize {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct State {
+    /// Every fresh EVM frame starts with an empty return buffer (EIP-211).
+    pub empty_return_data: bool,
     pub bounds: super::bounds::Bounds,
     pub stack: Vec<Cell>,
     pub memory: Memory,
@@ -281,6 +315,7 @@ pub(super) struct State {
 impl State {
     pub fn new() -> Self {
         Self {
+            empty_return_data: true,
             bounds: super::bounds::Bounds::default(),
             stack: Vec::new(),
             memory: Memory::new(),
@@ -297,6 +332,11 @@ impl State {
             .fold(1usize, |work, cell| {
                 work.saturating_add(cell.abstract_value.clone_work())
                     .saturating_add(cell.abstract_value.work_size())
+                    .saturating_add(
+                        cell.cover
+                            .as_ref()
+                            .map_or(0, |cover| cover.len().saturating_mul(4)),
+                    )
             })
             .saturating_add(self.bounds.work_size().saturating_mul(4))
             .saturating_add(self.memory.work_size())

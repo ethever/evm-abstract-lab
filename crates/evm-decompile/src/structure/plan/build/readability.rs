@@ -90,6 +90,7 @@ impl<P: FnMut(Progress)> Planner<'_, P> {
                 then_edges,
                 else_edge: Some(other),
                 unresolved: false,
+                invalid_fallback: false,
                 invalid_targets,
                 ..
             } = &block.terminator

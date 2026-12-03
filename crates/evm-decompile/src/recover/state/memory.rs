@@ -26,6 +26,8 @@ impl Memory {
         }
         let (lower, upper) = bounds;
         let end = width.and_then(|size| upper.checked_add(U256::from(size)));
+        // Static byte fragments use the same may-write exclusion as words.
+        self.bytes.retain_outside(lower, end);
         self.words.retain(|key, _| {
             let Address::Exact(start) = key else {
                 return false;

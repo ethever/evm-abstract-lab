@@ -5,7 +5,7 @@ use super::{
     projected_terminator, transfer, value,
 };
 use evm_abstract_protocol::decompile_model::{
-    DispatchCase, DispatchTransition, EntityId, Ir, Terminator,
+    DispatchCase, DispatchTransition, EntityId, Ir, Terminator, U256,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -151,12 +151,12 @@ impl Dispatch<'_> {
     fn jump(
         &self,
         target: String,
-        edges: &[EntityId],
-        unresolved: bool,
+        jump: (&[EntityId], bool, &[U256]),
         transitions: &BTreeMap<EntityId, &DispatchTransition>,
         indent: usize,
         output: &mut Vec<Line>,
     ) {
+        let (edges, unresolved, invalid_targets) = jump;
         emit(output, self.node, indent, format!("match {target} {{"));
         for edge in edges {
             let pc = self
@@ -175,6 +175,16 @@ impl Dispatch<'_> {
             emit(output, owner, indent + 1, format!("{label}: {{"));
             self.edge(*edge, transitions, indent + 2, output);
             emit(output, owner, indent + 1, "}");
+        }
+        if unresolved {
+            for target in invalid_targets {
+                emit(
+                    output,
+                    self.node,
+                    indent + 1,
+                    format!("{target:#x}: exception(\"invalid jump destination\");"),
+                );
+            }
         }
         emit(
             output,
@@ -204,10 +214,12 @@ impl Dispatch<'_> {
                 edges,
                 unresolved,
                 invalid_targets,
+                invalid_fallback,
             } => {
                 if self.context.scope.lifted.is_some()
                     && edges.len() == 1
                     && !unresolved
+                    && !invalid_fallback
                     && invalid_targets.is_empty()
                 {
                     self.edge(edges[0], transitions, indent, output);
@@ -222,7 +234,13 @@ impl Dispatch<'_> {
                     } else {
                         value(*target)
                     };
-                    self.jump(target, edges, *unresolved, transitions, indent, output);
+                    self.jump(
+                        target,
+                        (edges, *unresolved, invalid_targets),
+                        transitions,
+                        indent,
+                        output,
+                    );
                 }
             }
             Terminator::Branch {
@@ -232,6 +250,7 @@ impl Dispatch<'_> {
                 else_edge,
                 unresolved,
                 invalid_targets,
+                invalid_fallback,
             } => {
                 let (owner, condition) = if self.context.scope.lifted.is_some() {
                     let semantic = self.context.index.source_block(self.context.ir, block);
@@ -259,6 +278,7 @@ impl Dispatch<'_> {
                 if self.context.scope.lifted.is_some()
                     && then_edges.len() == 1
                     && !unresolved
+                    && !invalid_fallback
                     && invalid_targets.is_empty()
                 {
                     self.edge(then_edges[0], transitions, indent + 1, output);
@@ -275,8 +295,7 @@ impl Dispatch<'_> {
                     };
                     self.jump(
                         target,
-                        then_edges,
-                        *unresolved,
+                        (then_edges, *unresolved, invalid_targets),
                         transitions,
                         indent + 1,
                         output,

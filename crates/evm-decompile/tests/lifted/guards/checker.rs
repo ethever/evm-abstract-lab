@@ -41,6 +41,7 @@ fn successors(terminator: &Terminator) -> Option<Vec<EntityId>> {
             edges,
             unresolved: false,
             invalid_targets,
+            invalid_fallback: false,
             ..
         } if invalid_targets.is_empty() && !edges.is_empty() => Some(edges.clone()),
         Terminator::Branch {
@@ -48,6 +49,7 @@ fn successors(terminator: &Terminator) -> Option<Vec<EntityId>> {
             else_edge: Some(other),
             unresolved: false,
             invalid_targets,
+            invalid_fallback: false,
             ..
         } if invalid_targets.is_empty() && !then_edges.is_empty() => {
             let mut all = then_edges.clone();
@@ -262,6 +264,7 @@ pub(super) fn certificate(stage: &Stage) {
             else_edge: Some(other),
             unresolved: false,
             invalid_targets,
+            invalid_fallback: false,
             ..
         } = &block.terminator
         else {

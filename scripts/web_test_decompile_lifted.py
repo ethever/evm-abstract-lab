@@ -219,11 +219,11 @@ def run(context):
     # Residual exits must use high expressions even when raw PUSH/ADD/ISZERO
     # bindings have disappeared; an opaque CALLDATALOAD target alone misses this.
     for name, code, completion in [
-        ("opaque-target", "5f3556", "partial"),
-        ("computed-target", "5f3560010156", "partial"),
+        ("opaque-target", "5f35565b00", "partial"),
+        ("computed-target", "5f35600101565b00", "partial"),
         ("invalid-target", "60ff56", "complete"),
-        ("conditional-target", "5f3515156020356001015700", "partial"),
-        ("final-unknown-branch", "5f3560203557", "partial"),
+        ("conditional-target", "5f35151560203560010157005b00", "partial"),
+        ("final-unknown-branch", "5b5f3560203557", "partial"),
         ("final-invalid-branch", "5f3560ff57", "complete"),
     ]:
         if name == "final-invalid-branch":

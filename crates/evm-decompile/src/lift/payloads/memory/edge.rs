@@ -13,6 +13,7 @@ impl<P: FnMut(usize) -> bool> Memory<'_, P> {
             else_edge,
             unresolved: false,
             invalid_targets,
+            invalid_fallback: false,
             ..
         } = &block.terminator
         else {

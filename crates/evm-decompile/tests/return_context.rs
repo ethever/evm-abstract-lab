@@ -187,6 +187,7 @@ fn singleton_returns(stage: &Stage, blocks: &[&Block]) {
             edges,
             unresolved: false,
             invalid_targets,
+            invalid_fallback: false,
         } = &block.terminator
         else {
             panic!(
@@ -909,6 +910,7 @@ fn untagged_return_witnesses_survive_unknown_before_first_helper_evaluation() {
                 edges,
                 unresolved: true,
                 invalid_targets,
+                invalid_fallback: false,
             } = &block.terminator
             else {
                 panic!("missing unknown return: {:?}", block.terminator);

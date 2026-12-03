@@ -254,6 +254,23 @@ pub(crate) fn validate_with_cancel(stage: &Stage, cancel: &Cancellation) -> Vali
                 ssa.push(format!("out of scope terminator value {v:?}"));
             }
         }
+        if matches!(
+            &b.terminator,
+            Terminator::Jump {
+                unresolved: true,
+                invalid_fallback: true,
+                ..
+            } | Terminator::Branch {
+                unresolved: true,
+                invalid_fallback: true,
+                ..
+            }
+        ) {
+            cfg.push(format!(
+                "block {:?} has both unknown and exceptional jump fallbacks",
+                b.id
+            ));
+        }
         for id in b.terminator.edges() {
             match edges.get(&id) {
                 Some(e) if e.from == b.id => {}

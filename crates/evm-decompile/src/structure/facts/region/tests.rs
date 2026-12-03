@@ -22,6 +22,7 @@ fn source(open: bool) -> Ir {
         else_edge: Some(id(right)),
         unresolved,
         invalid_targets: vec![],
+        invalid_fallback: false,
     };
     Ir {
         entry: Some(id(10)),

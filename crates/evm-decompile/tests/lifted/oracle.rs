@@ -77,6 +77,8 @@ fn select_target(
     edges: &[EntityId],
     value: U256,
     unresolved: bool,
+    invalid_targets: &[U256],
+    invalid_fallback: bool,
 ) -> Result<EntityId, ExecutionOutcome> {
     for id in edges {
         let edge = stage.ir.edge(*id).unwrap();
@@ -90,15 +92,17 @@ fn select_target(
             return Ok(*id);
         }
     }
-    Err(if unresolved {
-        ExecutionOutcome::PartialJump {
-            target: Some(value),
-        }
-    } else {
-        ExecutionOutcome::Exceptional {
-            reason: "invalid jump destination".to_owned(),
-        }
-    })
+    Err(
+        if unresolved && !invalid_fallback && !invalid_targets.contains(&value) {
+            ExecutionOutcome::PartialJump {
+                target: Some(value),
+            }
+        } else {
+            ExecutionOutcome::Exceptional {
+                reason: "invalid jump destination".to_owned(),
+            }
+        },
+    )
 }
 
 fn run(stage: &Stage, program: &LiftedProgram, raw: &Execution) -> ExecutionOutcome {
@@ -240,14 +244,25 @@ fn run(stage: &Stage, program: &LiftedProgram, raw: &Execution) -> ExecutionOutc
                 edges,
                 unresolved,
                 invalid_targets,
+                invalid_fallback,
             } => {
                 if let Some(expression) = high.target {
                     let value = eval_word(expression);
                     assert_eq!(value, raw_values[target]);
-                    select_target(stage, edges, value, *unresolved)
+                    select_target(
+                        stage,
+                        edges,
+                        value,
+                        *unresolved,
+                        invalid_targets,
+                        *invalid_fallback,
+                    )
                 } else {
                     assert!(
-                        !unresolved && invalid_targets.is_empty() && edges.len() == 1,
+                        !unresolved
+                            && !invalid_fallback
+                            && invalid_targets.is_empty()
+                            && edges.len() == 1,
                         "absorbed jump lacks resolved unique topology"
                     );
                     Ok(edges[0])
@@ -260,6 +275,7 @@ fn run(stage: &Stage, program: &LiftedProgram, raw: &Execution) -> ExecutionOutc
                 else_edge,
                 unresolved,
                 invalid_targets,
+                invalid_fallback,
             } => {
                 let test = predicate(&evaluate(
                     program,
@@ -276,9 +292,21 @@ fn run(stage: &Stage, program: &LiftedProgram, raw: &Execution) -> ExecutionOutc
                 } else if let Some(expression) = high.target {
                     let value = eval_word(expression);
                     assert_eq!(value, raw_values[target]);
-                    select_target(stage, then_edges, value, *unresolved)
+                    select_target(
+                        stage,
+                        then_edges,
+                        value,
+                        *unresolved,
+                        invalid_targets,
+                        *invalid_fallback,
+                    )
                 } else {
-                    assert!(!unresolved && invalid_targets.is_empty() && then_edges.len() == 1);
+                    assert!(
+                        !unresolved
+                            && !invalid_fallback
+                            && invalid_targets.is_empty()
+                            && then_edges.len() == 1
+                    );
                     Ok(then_edges[0])
                 }
             }

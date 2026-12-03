@@ -13,11 +13,13 @@ strict_record! { pub struct OptionalOperation { pub operation: Option<EntityId> 
 strict_record! { pub struct Block { pub block: EntityId } }
 strict_record! { pub struct Edge { pub edge: EntityId } }
 strict_record! { pub struct Jump {
-    pub target: EntityId, pub edges: Vec<EntityId>, pub unresolved: bool, pub invalid_targets: Vec<U256>,
+    pub target: EntityId, pub edges: Vec<EntityId>, pub unresolved: bool,
+    pub invalid_targets: Vec<U256>, pub invalid_fallback: bool = false,
 } }
 strict_record! { pub struct Branch {
     pub condition: EntityId, pub target: EntityId, pub then_edges: Vec<EntityId>,
-    pub else_edge: Option<EntityId>, pub unresolved: bool, pub invalid_targets: Vec<U256>,
+    pub else_edge: Option<EntityId>, pub unresolved: bool,
+    pub invalid_targets: Vec<U256>, pub invalid_fallback: bool = false,
 } }
 strict_record! { pub struct Exit { pub kind: ExitKind, pub values: Vec<EntityId> } }
 strict_record! { pub struct Trap { pub reason: String } }
@@ -84,11 +86,13 @@ impl<'de> Deserialize<'de> for Terminator {
                 edges,
                 unresolved,
                 invalid_targets,
+                invalid_fallback,
             }) => Self::Jump {
                 target,
                 edges,
                 unresolved,
                 invalid_targets,
+                invalid_fallback,
             },
             TerminatorWire::Branch(Branch {
                 condition,
@@ -97,6 +101,7 @@ impl<'de> Deserialize<'de> for Terminator {
                 else_edge,
                 unresolved,
                 invalid_targets,
+                invalid_fallback,
             }) => Self::Branch {
                 condition,
                 target,
@@ -104,6 +109,7 @@ impl<'de> Deserialize<'de> for Terminator {
                 else_edge,
                 unresolved,
                 invalid_targets,
+                invalid_fallback,
             },
             TerminatorWire::Exit(Exit { kind, values }) => Self::Exit { kind, values },
             TerminatorWire::Trap(Trap { reason }) => Self::Trap { reason },

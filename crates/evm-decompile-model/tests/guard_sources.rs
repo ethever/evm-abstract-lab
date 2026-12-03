@@ -45,6 +45,7 @@ fn fixture() -> Ir {
                     else_edge: Some(id(201)),
                     unresolved: false,
                     invalid_targets: vec![],
+                    invalid_fallback: false,
                 },
             ),
             block(

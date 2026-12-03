@@ -16,7 +16,14 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                 .bounds
                 .work_size()
                 .saturating_mul(
-                    analysis_kernel::cost::tree_work(state.bounds.pairs.len()).saturating_add(1),
+                    analysis_kernel::cost::tree_work(
+                        state
+                            .bounds
+                            .pairs
+                            .len()
+                            .saturating_add(state.bounds.sums.len()),
+                    )
+                    .saturating_add(1),
                 )
                 .saturating_mul(8),
         ) {
@@ -44,14 +51,21 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                 .bounds
                 .work_size()
                 .saturating_mul(
-                    analysis_kernel::cost::tree_work(state.bounds.pairs.len()).saturating_add(1),
+                    analysis_kernel::cost::tree_work(
+                        state
+                            .bounds
+                            .pairs
+                            .len()
+                            .saturating_add(state.bounds.sums.len()),
+                    )
+                    .saturating_add(1),
                 )
                 .saturating_mul(8),
         ) {
             return None;
         }
         let mut singletons = Vec::new();
-        if opcode == 0x01 {
+        if matches!(opcode, 0x01 | 0x03) {
             if !self.owner.pay(args.iter().fold(0usize, |n, c| {
                 n.saturating_add(c.abstract_value.singleton_work())
             })) {
@@ -85,12 +99,18 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             range.high = range.high.min(numeric.high);
         }
         for _ in 0..size {
+            let induction_work = state.bounds.sums.len().saturating_mul(
+                evm_bytecode::word::evaluation_work(0x04)
+                    .saturating_add(evm_bytecode::word::evaluation_work(0x02))
+                    .saturating_add(evm_bytecode::word::evaluation_work(0x03).saturating_mul(2)),
+            );
             if !self.owner.pay(
                 state
                     .bounds
                     .work_size()
                     .saturating_add(size)
-                    .saturating_mul(4),
+                    .saturating_mul(4)
+                    .saturating_add(induction_work),
             ) {
                 return None;
             }
@@ -101,6 +121,28 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                     .and_then(|v| v.checked_add(b));
                 if let Some(high) = high {
                     let old = &mut state.bounds.ranges[left].high;
+                    if high < *old {
+                        *old = high;
+                        changed = true;
+                    }
+                }
+            }
+            for (&(left, right, a), &b) in &state.bounds.sums {
+                if let Some(high) = a
+                    .checked_mul(state.bounds.ranges[right].low)
+                    .and_then(|other| b.checked_sub(other))
+                {
+                    let old = &mut state.bounds.ranges[left].high;
+                    if high < *old {
+                        *old = high;
+                        changed = true;
+                    }
+                }
+                if let Some(high) = b
+                    .checked_sub(state.bounds.ranges[left].low)
+                    .and_then(|remaining| remaining.checked_div(a))
+                {
+                    let old = &mut state.bounds.ranges[right].high;
                     if high < *old {
                         *old = high;
                         changed = true;
@@ -271,7 +313,13 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             )
             .saturating_add(size.saturating_mul(12))
         });
-        let pairs = old.pairs.len().saturating_add(new.bounds.pairs.len());
+        let pairs = old
+            .pairs
+            .len()
+            .saturating_add(new.bounds.pairs.len())
+            .saturating_add(old.sums.len())
+            .saturating_add(new.bounds.sums.len());
+        let candidates = candidates.saturating_mul(2);
         let maximum = pairs
             .saturating_add(candidates)
             .saturating_add(old.inputs.len());

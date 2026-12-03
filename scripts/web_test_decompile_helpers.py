@@ -193,7 +193,7 @@ def submit(context, page, canvas, bytecode, name, strategy="Dispatcher", fork=No
     assert result["id"] == job["id"]
     assert result["publication"].isdigit()
     artifact = result["artifact"]
-    assert artifact["schema_version"] == 12
+    assert artifact["schema_version"] == 13
     assert artifact["config"]["strategy"] == {"Dispatcher": "dispatcher", "Code duplication": "code_duplication"}[strategy]
     selected_fork = request["fork"]
     assert artifact["input"]["fork"] == selected_fork.lower()

@@ -50,7 +50,7 @@ impl SharedSourceIndex<'_> {
                     charge(pay, raw.operations.len().saturating_mul(4))?;
                     if raw.terminator.is_partial()
                         || matches!(raw.terminator, T::Exit { .. } | T::Trap { .. })
-                        || matches!(&raw.terminator,T::Jump{invalid_targets,..}|T::Branch{invalid_targets,..} if !invalid_targets.is_empty())
+                        || raw.terminator.has_invalid_jump()
                         || matches!(&raw.terminator, T::Jump { edges, .. } if edges.is_empty())
                         || matches!(&raw.terminator, T::Branch { then_edges, else_edge, .. } if then_edges.is_empty() || else_edge.is_none())
                         || raw.operations.iter().any(|op| {

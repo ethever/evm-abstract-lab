@@ -86,6 +86,7 @@ fn fold(owner: &mut Builder<impl FnMut(Progress)>, ir: &mut Ir) -> bool {
             else_edge,
             unresolved,
             invalid_targets,
+            invalid_fallback,
         } = &b.terminator
         {
             let choices = facts.get(condition);
@@ -103,6 +104,7 @@ fn fold(owner: &mut Builder<impl FnMut(Progress)>, ir: &mut Ir) -> bool {
                     edges: then_edges.clone(),
                     unresolved: *unresolved,
                     invalid_targets: invalid_targets.clone(),
+                    invalid_fallback: *invalid_fallback,
                 };
             }
         }
@@ -119,6 +121,15 @@ pub(crate) fn ir_size(ir: &Ir) -> usize {
         .saturating_add(ir.runtime_bytecode.as_ref().map_or(0, Vec::len));
     for b in &ir.blocks {
         units = units.saturating_add(b.parameters.len());
+        if let Terminator::Jump {
+            invalid_targets, ..
+        }
+        | Terminator::Branch {
+            invalid_targets, ..
+        } = &b.terminator
+        {
+            units = units.saturating_add(invalid_targets.len().saturating_mul(4));
+        }
         for o in &b.operations {
             units = units.saturating_add(1 + o.inputs.len() + o.outputs.len());
         }

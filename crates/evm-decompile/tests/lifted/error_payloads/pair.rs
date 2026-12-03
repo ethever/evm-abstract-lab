@@ -1,7 +1,7 @@
 //! The reported Pair failure path remains pinned to its genuine source PCs.
 use super::*;
-use evm_decompile::{Completion, EntityId, ExecutionDomain, Fork, Input};
-use std::sync::OnceLock;
+use evm_decompile::{Block, Completion, ExecutionDomain, Fork, Input, Stage};
+use std::{collections::BTreeSet, sync::OnceLock};
 
 fn artifacts() -> &'static [Artifact; 2] {
     static ARTIFACTS: OnceLock<[Artifact; 2]> = OnceLock::new();
@@ -40,17 +40,56 @@ fn artifacts() -> &'static [Artifact; 2] {
     })
 }
 
+fn second_transfer_failure(stage: &Stage) -> &Block {
+    let ir = &stage.ir;
+    // Pin the second transfer's actual call site, then follow its recovered
+    // context up to _safeTransfer's return. Arena IDs change when recovery
+    // discovers other contexts, and this source constructor has several copies.
+    let calls: Vec<_> = ir
+        .blocks
+        .iter()
+        .filter(|block| {
+            block.operations.last().is_some_and(|op| {
+                op.opcode == 0x56 && op.source.is_some_and(|source| source.pc == 2272)
+            })
+        })
+        .collect();
+    assert_eq!(calls.len(), 1, "the pinned second transfer call must exist");
+    let mut pending = calls[0].terminator.edges();
+    let mut visited = BTreeSet::new();
+    let mut failures = Vec::new();
+    while let Some(edge) = pending.pop() {
+        let block = ir.block(ir.edge(edge).unwrap().to).unwrap();
+        if !visited.insert(block.id) {
+            continue;
+        }
+        let terminal = block.operations.last().unwrap();
+        match terminal.source.unwrap().pc {
+            8679 => assert_eq!(terminal.opcode, 0x56),
+            8672 => {
+                assert_eq!(terminal.opcode, 0xfd);
+                failures.push(block);
+            }
+            _ => pending.extend(block.terminator.edges()),
+        }
+    }
+    assert_eq!(
+        failures.len(),
+        1,
+        "the second transfer must reach its original failure constructor"
+    );
+    let block = failures[0];
+    assert_eq!(block.source.unwrap().pc, 8571);
+    assert_eq!(block.source.unwrap().end_pc, 8673);
+    block
+}
+
 #[test]
 fn genuine_pair_second_transfer_failure_has_a_source_checked_bounded_payload() {
     let [generic, ethereum] = artifacts();
     for artifact in [generic, ethereum] {
         let (stage, program) = lifted(artifact);
-        let block = stage
-            .ir
-            .blocks
-            .iter()
-            .find(|block| block.operations.iter().any(|op| op.id == EntityId(17791)))
-            .unwrap();
+        let block = second_transfer_failure(stage);
         let terminal = block.operations.last().unwrap();
         assert_eq!(terminal.opcode, 0xfd);
         assert_eq!(terminal.source.unwrap().pc, 8672);
@@ -59,14 +98,21 @@ fn genuine_pair_second_transfer_failure_has_a_source_checked_bounded_payload() {
             .iter()
             .find(|proof| proof.operation == terminal.id);
         let text = render_text(artifact);
-        let raw_first_load = "v17739 = evm.mload(offset = 0x40)";
+        let first_load = block
+            .operations
+            .iter()
+            .find(|op| op.source.is_some_and(|source| source.pc == 8574))
+            .unwrap();
+        assert_eq!(first_load.opcode, 0x51);
+        assert_eq!(first_load.outputs.len(), 1);
+        let raw_first_load = format!("v{} = evm.mload(offset = 0x40)", first_load.outputs[0].0);
         if artifact.config.execution_domain == ExecutionDomain::Generic {
             assert!(
                 proof.is_none(),
                 "Generic execution must retain the unproved source constructor"
             );
             assert!(
-                text.contains(raw_first_load),
+                text.contains(&raw_first_load),
                 "the reported Generic constructor stays visible"
             );
         } else {
@@ -102,7 +148,7 @@ fn genuine_pair_second_transfer_failure_has_a_source_checked_bounded_payload() {
                 Some("evm.revert(\"UniswapV2: TRANSFER_FAILED\");".into())
             );
             assert!(
-                !text.contains(raw_first_load),
+                !text.contains(&raw_first_load),
                 "the selected bounded output must fold the actual reported constructor"
             );
             let predecessor = stage

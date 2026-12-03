@@ -382,7 +382,7 @@ fn structured_text_prints_one_terminal_and_readable_partial_and_fault_exits() {
     assert!(text.contains("trap(\"EVM stack underflow\")"), "{text}");
     assert!(!text.contains("evm.add("));
     let unknown = decompile(
-        &Input::new(vec![0x5f, 0x35, 0x56], Fork::Osaka),
+        &Input::new(vec![0x5f, 0x35, 0x56, 0x5b, 0x00], Fork::Osaka),
         &Config::default(),
     );
     assert!(render_text(&unknown).contains("partial_indirect_exit"));

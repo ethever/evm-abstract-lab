@@ -4,10 +4,13 @@
 //! A refused optional consequence preserves an upper approximation; only proved
 //! branch infeasibility removes an edge. Wire publication never feeds back here.
 
-use super::state::Address;
 use super::{
     Recovery,
     state::{AbstractValue, Cell, State},
+};
+use super::{
+    covers::{Cover, Observation},
+    state::Address,
 };
 use crate::{Completion, DiagnosticCode, Progress, U256, ValueFact};
 use evm_domain::{
@@ -258,13 +261,19 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         pc: usize,
         args: &[Cell],
         state: &State,
-    ) -> Option<AbstractValue> {
+    ) -> Option<Observation> {
         if matches!(code, 0x35 | 0x40 | 0x49 | 0x51 | 0x54 | 0x5c)
             && !self.owner.pay(args[0].abstract_value.singleton_work())
         {
             return None;
         }
         let value = match code {
+            0x3d if state.empty_return_data => {
+                if !self.owner.pay(self.algebra.literal_quote_work(U256::ZERO)) {
+                    return None;
+                }
+                AbstractValue::constant(U256::ZERO)
+            }
             0x5f..=0x7f | 0x58 | 0x38 => {
                 let literal = match code {
                     0x58 => U256::from(pc),
@@ -275,6 +284,23 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                     return None;
                 }
                 AbstractValue::constant(literal)
+            }
+            0x59 => {
+                if let Some(size) = state.memory.active_size {
+                    if !self.owner.pay(self.algebra.literal_quote_work(size)) {
+                        return None;
+                    }
+                    AbstractValue::constant(size)
+                } else {
+                    if !self.owner.pay(
+                        self.algebra
+                            .numeric_algebra()
+                            .summary_construction_work(SummaryConstruction::Top),
+                    ) {
+                        return None;
+                    }
+                    AbstractValue::top()
+                }
             }
             0x51 | 0x54 | 0x5c => {
                 // Map hits clone an existing value under instruction_work.
@@ -295,7 +321,13 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                 let address = Address::of(&args[0].abstract_value);
                 match code {
                     0x51 => {
-                        self.memory_value(&args[0].abstract_value, state, address, factories)?
+                        return self.memory_value(
+                            &args[0].abstract_value,
+                            args[0].cover.as_ref(),
+                            state,
+                            address,
+                            factories,
+                        );
                     }
                     0x54 => state.storage.read(address.as_ref()),
                     _ => state.transient.read(address.as_ref()),
@@ -364,7 +396,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                 }
             }
         };
-        Some(value)
+        Some(Observation::numeric(value))
     }
 
     /// Observe every address in a complete finite cover without conflating
@@ -373,10 +405,11 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
     fn memory_value(
         &mut self,
         offset: &AbstractValue,
+        offset_cover: Option<&Cover>,
         state: &State,
         address: Option<Address>,
         factories: usize,
-    ) -> Option<AbstractValue> {
+    ) -> Option<Observation> {
         let forwarding = match address.as_ref() {
             Some(Address::Exact(_)) => true,
             Some(address @ Address::Expression(_)) => {
@@ -393,11 +426,40 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             None => false,
         };
         if forwarding {
-            return Some(state.memory.read(address.as_ref()));
+            return self.memory_observation(state, address.as_ref());
         }
-        let Some(candidates) = offset.constants().filter(|set| !set.is_empty()) else {
-            return Some(state.memory.read(address.as_ref()));
+        let candidates: Vec<_> = if let Some(candidates) = offset_cover {
+            if !self.owner.pay(
+                candidates
+                    .len()
+                    .saturating_mul(offset.work_size().saturating_add(8)),
+            ) {
+                return None;
+            }
+            candidates
+                .iter()
+                .copied()
+                .filter(|candidate| offset.numeric().contains(*candidate))
+                .collect()
+        } else if let Some(candidates) = offset.constants().filter(|set| !set.is_empty()) {
+            if !self.owner.pay(candidates.len().saturating_mul(4)) {
+                return None;
+            }
+            candidates.iter().copied().collect()
+        } else {
+            if !state.memory.has_static_bytes() {
+                return self.memory_observation(state, address.as_ref());
+            }
+            let Some(candidates) =
+                self.bounded_observation_offsets(offset, state.memory.zero_after())?
+            else {
+                return self.memory_observation(state, address.as_ref());
+            };
+            candidates
         };
+        if candidates.is_empty() {
+            return self.memory_observation(state, address.as_ref());
+        }
         // The instruction and its factory reservation cover one read only.
         // Reserve all additional reads/factories and enumeration before the
         // first lookup or clone. Joins keep their existing individual quotes.
@@ -408,17 +470,89 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             return None;
         }
         let mut result = None;
+        let mut result_cover = None;
         for candidate in candidates {
             if !self.owner.pay(0) {
                 return None;
             }
-            let observed = state.memory.read(Some(&Address::Exact(*candidate)));
+            let Observation {
+                value: observed,
+                cover: observed_cover,
+            } = self.memory_observation(state, Some(&Address::Exact(candidate)))?;
             result = Some(match result {
-                Some(previous) => self.join_value(&previous, &observed, false)?,
-                None => observed,
+                Some(previous) => {
+                    let joined = self.join_value(&previous, &observed, false)?;
+                    result_cover = if joined.constants().is_some() {
+                        None
+                    } else {
+                        let left = self.complete_cover(&previous, result_cover.as_ref())?;
+                        let right = self.complete_cover(&observed, observed_cover.as_ref())?;
+                        self.union_covers(left, right)?
+                    };
+                    joined
+                }
+                None => {
+                    result_cover = observed_cover;
+                    observed
+                }
             });
         }
         // A refused traversal never publishes a finite prefix as complete.
-        self.owner.pay(0).then_some(result).flatten()
+        if !self.owner.pay(0) {
+            return None;
+        }
+        result.map(|value| Observation {
+            value,
+            cover: result_cover,
+        })
+    }
+
+    fn memory_observation(
+        &mut self,
+        state: &State,
+        address: Option<&Address>,
+    ) -> Option<Observation> {
+        if !state.memory.has_static_bytes()
+            || address.is_some_and(|address| state.memory.words.contains_key(address))
+        {
+            return Some(Observation::numeric(state.memory.read(address)));
+        }
+        let Some(start) = address.and_then(|address| match address {
+            Address::Exact(offset) => u64::try_from(*offset).ok(),
+            Address::Expression(_) => None,
+        }) else {
+            return Some(Observation::numeric(state.memory.read(address)));
+        };
+        let limit = self.algebra.spec().capacity().max(self.program.byte_len());
+        if !self.owner.pay(state.memory.work_size().saturating_mul(64)) {
+            return None;
+        }
+        let Some(variants) = state.memory.static_variant_count(start, limit) else {
+            return Some(Observation::numeric(state.memory.read(address)));
+        };
+        if !self.owner.pay(state.memory.static_read_work(variants)) {
+            return None;
+        }
+        let Some(variants) =
+            state
+                .memory
+                .read_static(start, &self.owner.artifact.input.runtime_bytecode, variants)
+        else {
+            return Some(Observation::numeric(state.memory.read(address)));
+        };
+        let mut joined = None;
+        for variant in &variants {
+            if !self.owner.pay(self.algebra.literal_quote_work(*variant)) {
+                return None;
+            }
+            let value = AbstractValue::constant(*variant);
+            joined = Some(match joined {
+                Some(previous) => self.join_value(&previous, &value, false)?,
+                None => value,
+            });
+        }
+        let value = joined.unwrap_or_else(|| state.memory.read(address));
+        let cover = (value.constants().is_none() && !variants.is_empty()).then(|| variants.into());
+        Some(Observation { value, cover })
     }
 }

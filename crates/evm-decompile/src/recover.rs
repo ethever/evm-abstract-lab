@@ -7,6 +7,7 @@
 
 mod bounds;
 mod context;
+mod covers;
 mod feedback;
 mod memory;
 mod state;
@@ -20,7 +21,7 @@ use crate::{
     ValueFact, ValueKind, artifact::Builder, effects::effects,
 };
 use analysis_kernel::{Worklist, cost};
-use context::ContextKey;
+use context::{ContextDemand, ContextKey};
 use evm_bytecode::Program;
 use evm_domain::{
     DomainSpec, EvmNumericAlgebra, FiniteConstantSet, FiniteSetAlgebra, ProductAlgebra,
@@ -28,11 +29,8 @@ use evm_domain::{
 };
 use feedback::FeedbackGraph;
 use state::{AbstractValue, Address, Cell, State};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroUsize,
-};
-use targets::{JumpSite, TargetPools};
+use std::{collections::BTreeMap, num::NonZeroUsize};
+use targets::{JumpEdges, JumpSite, TargetCandidates, TargetPools};
 
 pub(crate) fn run(owner: &mut Builder<impl FnMut(Progress)>) -> bool {
     if !owner.pay(1) {
@@ -133,7 +131,11 @@ pub(crate) fn run(owner: &mut Builder<impl FnMut(Progress)>) -> bool {
     );
     let algebra = ValueAlgebra::new(ProductAlgebra::from_spec(spec));
     let blocks = source.blocks.len();
+    let Some(demand) = ContextDemand::compute(&program, owner) else {
+        return false;
+    };
     let mut recovery = Recovery {
+        demand,
         owner,
         program: &program,
         templates: source.clone(),
@@ -157,7 +159,9 @@ pub(crate) fn run(owner: &mut Builder<impl FnMut(Progress)>) -> bool {
     recovery.reindex();
     if blocks > 0 {
         recovery.states[0] = Some(State::new());
-        recovery.contexts.insert(ContextKey::new(0, &[]), 0);
+        recovery
+            .contexts
+            .insert(ContextKey::new(0, &[], Vec::new()), 0);
         if !recovery.enqueue(0) {
             return false;
         }
@@ -226,6 +230,15 @@ pub(crate) fn run(owner: &mut Builder<impl FnMut(Progress)>) -> bool {
     // the graph reachable through the final terminators, including their SSA data.
     crate::transform::prune(&mut recovery.ir);
     for block in &recovery.ir.blocks {
+        if block.terminator.has_invalid_jump() {
+            recovery.owner.diagnostic(
+                DiagnosticCode::InvalidJump,
+                Severity::Info,
+                Some(block.id),
+                block.source,
+                "non-JUMPDEST targets are represented as explicit exceptional exits".to_owned(),
+            );
+        }
         if block.terminator.is_partial() {
             recovery.owner.partial();
             recovery.owner.diagnostic(
@@ -389,18 +402,20 @@ struct Recovery<'a, P: FnMut(Progress)> {
     states: Vec<Option<State>>,
     origins: Vec<usize>,
     contexts: BTreeMap<ContextKey, usize>,
+    demand: Vec<ContextDemand>,
     jump_targets: TargetPools,
     feedback: FeedbackGraph,
     queue: Worklist<usize>,
-    edges: BTreeMap<(usize, usize, EdgeKind), EntityId>,
+    edges: BTreeMap<(usize, usize, EdgeKind), usize>,
     algebra: ValueAlgebra<ProductAlgebra>,
     // Coarse publication joins are separate from the executable product state.
     wire_algebra: FiniteSetAlgebra,
     updates: Vec<usize>,
     value_index: BTreeMap<EntityId, usize>,
-    // Retain discovered legal targets even if a value reaches top before its
-    // first JUMP evaluation. Candidates never close an unresolved jump.
-    target_candidates: BTreeMap<EntityId, BTreeSet<usize>>,
+    // Retain literal target witnesses even if a value reaches top before its
+    // first JUMP evaluation. Legal and invalid witnesses remain distinguishable
+    // after joins, and never close an unresolved jump on their own.
+    target_candidates: BTreeMap<EntityId, TargetCandidates>,
     parents: BTreeMap<EntityId, Vec<EntityId>>,
     copies: Vec<(EntityId, EntityId)>,
     // Includes source templates and real recovery context copies.
@@ -467,22 +482,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
     // other paths and earlier iterations of the same static SSA operation.
     fn publish(&mut self, id: EntityId, fact: ValueFact) -> Option<()> {
         if let ValueFact::Constants(values) = &fact {
-            if !self
-                .owner
-                .pay(values.len().saturating_mul(cost::key_lookup_work(
-                    self.program.jumpdest_blocks().len(),
-                    1,
-                )))
-            {
-                return None;
-            }
-            let targets: BTreeSet<_> = values
-                .iter()
-                .filter_map(|v| u64::try_from(*v).ok())
-                .filter_map(|v| usize::try_from(v).ok())
-                .filter(|pc| self.program.jumpdest_blocks().contains_key(pc))
-                .collect();
-            self.remember_targets(id, targets)?;
+            self.remember_target_words(id, values)?;
         }
         let index = self.value_index[&id];
         let candidates =
@@ -508,7 +508,31 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         self.ir.values[index].fact = fact;
         Some(())
     }
-    fn remember_targets(&mut self, id: EntityId, targets: BTreeSet<usize>) -> Option<bool> {
+    fn remember_target_words(&mut self, id: EntityId, values: &[U256]) -> Option<()> {
+        if !self.owner.pay(values.len().saturating_mul(
+            cost::key_lookup_work(values.len(), 4).saturating_add(cost::key_lookup_work(
+                self.program.jumpdest_blocks().len(),
+                1,
+            )),
+        )) {
+            return None;
+        }
+        let mut targets = TargetCandidates::default();
+        for word in values {
+            if let Some(pc) = u64::try_from(*word)
+                .ok()
+                .and_then(|pc| usize::try_from(pc).ok())
+                .filter(|pc| self.program.jumpdest_blocks().contains_key(pc))
+            {
+                targets.legal.insert(pc);
+            } else if targets.invalid.len() < self.algebra.spec().capacity() {
+                targets.invalid.insert(*word);
+            }
+        }
+        self.remember_targets(id, targets)?;
+        Some(())
+    }
+    fn remember_targets(&mut self, id: EntityId, targets: TargetCandidates) -> Option<bool> {
         if targets.is_empty() {
             return Some(false);
         }
@@ -518,16 +542,31 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         {
             return None;
         }
-        let old_size = self.target_candidates.get(&id).map_or(0, BTreeSet::len);
-        if !self.owner.pay(
-            targets
-                .len()
-                .saturating_mul(cost::tree_work(old_size.saturating_add(targets.len()))),
-        ) {
+        let old_size = self
+            .target_candidates
+            .get(&id)
+            .map_or(0, TargetCandidates::len);
+        if !self
+            .owner
+            .pay(targets.len().saturating_mul(cost::key_lookup_work(
+                old_size.saturating_add(targets.len()),
+                4,
+            )))
+        {
             return None;
         }
         let known = self.target_candidates.entry(id).or_default();
-        known.extend(targets);
+        known.legal.extend(targets.legal);
+        // A historical witness set supplements an unresolved value; it is not
+        // a complete finite cover. Keep admitted invalid witnesses monotonically
+        // without letting ordinary loop data create an unbounded side lattice.
+        let capacity = self.algebra.spec().capacity();
+        for word in targets.invalid {
+            if known.invalid.len() >= capacity {
+                break;
+            }
+            known.invalid.insert(word);
+        }
         Some(known.len() != old_size)
     }
     fn inherit_targets(&mut self, id: EntityId, source: EntityId) -> Option<bool> {
@@ -543,14 +582,18 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         let Some(targets) = self.target_candidates.get(&source) else {
             return Some(false);
         };
-        if !self.owner.pay(targets.len()) {
+        if !self.owner.pay(targets.len().saturating_mul(4)) {
             return None;
         }
         let targets = targets.clone();
         self.remember_targets(id, targets)
     }
     fn context_key(&mut self, original: usize, state: &State) -> Option<ContextKey> {
-        let height = state.stack.len();
+        let returns = self.demand[original].memory_returns(state, self.program, self.owner)?;
+        let height = state
+            .stack
+            .len()
+            .saturating_add(returns.len().saturating_mul(3));
         // Include key construction, comparison and a possible owned insertion.
         if !self.owner.pay(cost::key_lookup_work(
             self.contexts.len(),
@@ -558,7 +601,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         )) {
             return None;
         }
-        Some(ContextKey::new(original, &state.stack))
+        Some(ContextKey::new(original, &state.stack, returns))
     }
     fn copy_context(&mut self, original: usize) -> Option<usize> {
         if wide_count(self.ir.blocks.len()) >= self.owner.limits().max_blocks {
@@ -671,8 +714,8 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         }
         let mut edge_state = state.clone();
         edge_state.forget_runtime();
+        let key = self.context_key(original, &edge_state)?;
         let state = &edge_state;
-        let key = self.context_key(original, state)?;
         let index = if let Some(i) = self.contexts.get(&key) {
             *i
         } else {
@@ -754,18 +797,25 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         let before_bounds = incoming.bounds.clone();
         let before_stack = incoming.stack.clone();
         debug_assert_eq!(incoming.stack.len(), state.stack.len());
-        let mut changed = false;
+        let mut new_targets = false;
         let widen = feedback && self.updates[index] >= self.algebra.spec().widening_after_updates();
         for (old, new) in incoming.stack.iter_mut().zip(&state.stack) {
             // Control tags are immutable context identity, including the active
             // target. Numeric/candidate growth never changes this projection.
             debug_assert_eq!(old.control, new.control);
-            changed |= self.inherit_targets(old.value, new.value)?;
-            let next = self.join_value(&old.abstract_value, &new.abstract_value, widen)?;
-            if old.abstract_value != next {
-                old.abstract_value = next;
-                changed = true;
-            }
+            new_targets |= self.inherit_targets(old.value, new.value)?;
+            let cover = if old.cover.is_some() || new.cover.is_some() {
+                self.join_cell_covers(old, new)?
+            } else {
+                None
+            };
+            old.abstract_value =
+                self.join_value(&old.abstract_value, &new.abstract_value, widen)?;
+            old.cover = if old.abstract_value.constants().is_some() {
+                None
+            } else {
+                cover
+            };
         }
         incoming.memory.merge(&state.memory, |left, right| {
             self.join_value(left, right, widen)
@@ -777,6 +827,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             self.join_value(left, right, widen)
         })?;
         incoming.relations = incoming.relations.join(&state.relations);
+        incoming.empty_return_data &= state.empty_return_data;
         self.join_bounds(
             &before_bounds,
             &before_stack,
@@ -785,8 +836,9 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             widen,
             feedback,
         )?;
-        changed |= self.states[index].as_ref() != Some(&incoming);
-        if changed {
+        // A widening followed by reduction can restore the exact old state.
+        // Only the final entry or independent jump evidence can wake this block.
+        if new_targets || self.states[index].as_ref() != Some(&incoming) {
             self.updates[index] = self.updates[index].saturating_add(1);
             self.states[index] = Some(incoming);
             if !self.enqueue(index) {
@@ -804,33 +856,28 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         memory: EntityId,
         effect: EntityId,
     ) -> EntityId {
-        let target = self.ir.blocks[index].id;
-        let edge_id = if let Some(id) = self.edges.get(&(from, index, kind)) {
-            *id
-        } else {
-            let id = self.owner.id();
-            self.edges.insert((from, index, kind), id);
+        // Recovery appends edges until publication. The existing context-edge
+        // index can address the vector directly on every subsequent visit.
+        let position = *self.edges.entry((from, index, kind)).or_insert_with(|| {
+            let position = self.ir.edges.len();
             self.ir.edges.push(Edge {
-                id,
+                id: self.owner.id(),
                 from: self.ir.blocks[from].id,
-                to: target,
+                to: self.ir.blocks[index].id,
                 kind,
                 arguments: Vec::new(),
                 memory,
                 effect,
             });
-            id
-        };
-        let edge = self
-            .ir
-            .edges
-            .iter_mut()
-            .find(|e| e.id == edge_id)
-            .expect("allocated edge");
-        edge.arguments = state.stack.iter().map(|c| c.value).collect();
+            position
+        });
+        let edge = &mut self.ir.edges[position];
+        edge.arguments.clear();
+        edge.arguments
+            .extend(state.stack.iter().map(|cell| cell.value));
         edge.memory = memory;
         edge.effect = effect;
-        edge_id
+        edge.id
     }
     fn jump(
         &mut self,
@@ -840,7 +887,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         state: &State,
         memory: EntityId,
         effect: EntityId,
-    ) -> Option<(Vec<EntityId>, bool, Vec<U256>)> {
+    ) -> Option<JumpEdges> {
         let site = JumpSite {
             original: self.origins[from],
             height: self.states[from]
@@ -858,11 +905,16 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         }
         let mut invalid = Vec::new();
         let target_fact = self.value_fact(&target_value)?;
-        let (discovered, unresolved) = if let ValueFact::Constants(targets) = &target_fact {
+        let finite_targets = target.cover.as_deref().or(match &target_fact {
+            ValueFact::Constants(values) => Some(values.as_slice()),
+            _ => None,
+        });
+        let (discovered, unresolved, invalid_fallback) = if let Some(targets) = finite_targets {
             if !self.owner.pay(
                 targets.len().saturating_mul(
                     cost::key_lookup_work(self.program.jumpdest_blocks().len(), 1)
                         .saturating_add(cost::tree_work(targets.len()))
+                        .saturating_add(target_value.numeric().work_size())
                         .saturating_add(2),
                 ),
             ) {
@@ -870,6 +922,9 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             }
             let mut discovered = Vec::new();
             for pc in targets {
+                if !target_value.numeric().contains(*pc) {
+                    continue;
+                }
                 let legal = u64::try_from(*pc)
                     .ok()
                     .and_then(|pc| usize::try_from(pc).ok())
@@ -882,7 +937,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
             }
             discovered.sort_unstable();
             discovered.dedup();
-            (discovered, false)
+            (discovered, false, false)
         } else {
             // Preserve finite contributions that joined top before the first
             // evaluation, including untagged computed control addresses.
@@ -893,13 +948,43 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                 return None;
             }
             let known = self.target_candidates.get(&target.value);
-            if !self.owner.pay(known.map_or(0, BTreeSet::len)) {
+            if !self.owner.pay(
+                known.map_or(0, TargetCandidates::len).saturating_mul(
+                    target_value
+                        .numeric()
+                        .work_size()
+                        .saturating_add(cost::key_lookup_work(
+                            self.program.jumpdest_blocks().len(),
+                            1,
+                        ))
+                        .saturating_add(cost::tree_work(known.map_or(0, TargetCandidates::len)))
+                        .saturating_add(2),
+                ),
+            ) {
                 return None;
             }
-            (
-                known.map_or_else(Vec::new, |targets| targets.iter().copied().collect()),
-                true,
-            )
+            let mut discovered = Vec::new();
+            if let Some(known) = known {
+                for pc in &known.legal {
+                    if target_value.numeric().contains(U256::from(*pc)) {
+                        discovered.push(*pc);
+                    }
+                }
+                for word in &known.invalid {
+                    if target_value.numeric().contains(*word) {
+                        invalid.push(*word);
+                    }
+                }
+            }
+            match targets::bounded_projection(
+                self.program,
+                target_value.numeric(),
+                self.algebra.spec().capacity(),
+                self.owner,
+            )? {
+                Some(projected) => (projected.legal, false, projected.invalid_fallback),
+                None => (discovered, true, false),
+            }
         };
         let wake = self.jump_targets.observe(site, &discovered, self.owner)?;
         for context in wake {
@@ -925,22 +1010,24 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
         }
         let mut edges = Vec::new();
         for pc in targets {
+            if !self.owner.pay(target_value.numeric().work_size()) {
+                return None;
+            }
+            if !target_value.numeric().contains(U256::from(pc)) {
+                continue;
+            }
             let original = self.program.jumpdest_blocks()[&pc];
             // Reconnect each discovered PC with this context's own frame. Its
             // stable full tag vector selects the same physical successor on
             // every evaluation, including target/pool widening.
             edges.push(self.connect(from, original, kind, state, memory, effect)?);
         }
-        if !invalid.is_empty() {
-            self.owner.diagnostic(
-                DiagnosticCode::InvalidJump,
-                Severity::Info,
-                Some(self.ir.blocks[from].id),
-                self.ir.blocks[from].source,
-                "known non-JUMPDEST target is an explicit exceptional exit".to_owned(),
-            );
-        }
-        Some((edges, unresolved, invalid))
+        Some(JumpEdges {
+            edges,
+            unresolved,
+            invalid_targets: invalid,
+            invalid_fallback,
+        })
     }
     fn transfer(&mut self, index: usize) -> bool {
         let origin = self.origins[index];
@@ -1059,7 +1146,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                     op.memory_input = Some(memory);
                 }
                 if let Some(output) = op.outputs.first().copied() {
-                    let Some(mut abstract_value) = self.operation_value(
+                    let Some(observation) = self.operation_value(
                         code,
                         instruction.immediate,
                         instruction.pc,
@@ -1068,9 +1155,15 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                     ) else {
                         return false;
                     };
+                    let mut abstract_value = observation.value;
                     if !self.refine_value(&mut abstract_value, &state.relations) {
                         return false;
                     }
+                    let Some(cover) =
+                        self.operation_cover(code, &args, &abstract_value, observation.cover)
+                    else {
+                        return false;
+                    };
                     // Forwarded observations keep their current execution's
                     // equality identity; newly computed/unknown values get a
                     // fresh temporary definition scoped to this transfer.
@@ -1085,7 +1178,9 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                     let Some(fact) = self.value_fact(&abstract_value) else {
                         return false;
                     };
-                    let control = if (0x5f..=0x7f).contains(&code) {
+                    let control = if (0x5f..=0x7f).contains(&code)
+                        && self.demand[origin].keeps_literal(position)
+                    {
                         u64::try_from(instruction.immediate.unwrap_or(U256::ZERO))
                             .ok()
                             .and_then(|v| usize::try_from(v).ok())
@@ -1093,6 +1188,11 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                     } else {
                         None
                     };
+                    if let Some(cover) = &cover
+                        && self.remember_target_words(output, cover).is_none()
+                    {
+                        return false;
+                    }
                     if self.publish(output, fact).is_none() {
                         return false;
                     }
@@ -1100,12 +1200,16 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                         value: output,
                         abstract_value,
                         control,
+                        cover,
                     });
                 }
                 if self
                     .bounds_step(&mut state, code, &args, op.outputs.len())
                     .is_none()
                 {
+                    return false;
+                }
+                if self.expand_memory(&mut state.memory, code, &args).is_none() {
                     return false;
                 }
                 if op.effects.memory_write {
@@ -1134,7 +1238,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                             &mut state.memory,
                             &args[0].abstract_value,
                             Some(1),
-                            None,
+                            Some(&args[1].abstract_value),
                         ),
                         0xf1 | 0xf2 | 0xf4 | 0xfa => {
                             let base = if matches!(code, 0xf1 | 0xf2) { 3 } else { 2 };
@@ -1149,7 +1253,20 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                                 None,
                             )
                         }
-                        0x37 | 0x39 | 0x3e | 0x5e | 0x3c => {
+                        0x39 => {
+                            let width = args[2]
+                                .abstract_value
+                                .singleton()
+                                .and_then(|v| u64::try_from(v).ok());
+                            self.copy_code_memory(
+                                &mut state.memory,
+                                &args[0].abstract_value,
+                                &args[1].abstract_value,
+                                args[1].cover.as_ref(),
+                                width,
+                            )
+                        }
+                        0x37 | 0x3e | 0x5e | 0x3c => {
                             let (offset, width) = if code == 0x3c { (1, 3) } else { (0, 2) };
                             let width = args[width]
                                 .abstract_value
@@ -1171,6 +1288,9 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                         return false;
                     }
                     memory = op.memory_output.expect("writers own a memory token");
+                }
+                if op.effects.return_data_write {
+                    state.empty_return_data = false;
                 }
                 if matches!(code, 0x55 | 0x5d)
                     && !self.owner.pay(args[0].abstract_value.singleton_work())
@@ -1197,8 +1317,12 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                 }
                 match code {
                     0x56 => {
-                        let Some((edges, unresolved, invalid_targets)) =
-                            self.jump(index, &args[0], EdgeKind::Jump, &state, memory, effect)
+                        let Some(JumpEdges {
+                            edges,
+                            unresolved,
+                            invalid_targets,
+                            invalid_fallback,
+                        }) = self.jump(index, &args[0], EdgeKind::Jump, &state, memory, effect)
                         else {
                             return false;
                         };
@@ -1207,6 +1331,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                             edges,
                             unresolved,
                             invalid_targets,
+                            invalid_fallback,
                         });
                     }
                     0x57 => {
@@ -1218,22 +1343,26 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                         };
                         let then_possible = then_state.is_some();
                         let else_possible = else_state.is_some();
-                        let (then_edges, unresolved, invalid_targets) =
-                            if let Some(then_state) = then_state {
-                                let Some(result) = self.jump(
-                                    index,
-                                    &args[0],
-                                    EdgeKind::True,
-                                    &then_state,
-                                    memory,
-                                    effect,
-                                ) else {
-                                    return false;
-                                };
-                                result
-                            } else {
-                                (Vec::new(), false, Vec::new())
+                        let JumpEdges {
+                            edges: then_edges,
+                            unresolved,
+                            invalid_targets,
+                            invalid_fallback,
+                        } = if let Some(then_state) = then_state {
+                            let Some(result) = self.jump(
+                                index,
+                                &args[0],
+                                EdgeKind::True,
+                                &then_state,
+                                memory,
+                                effect,
+                            ) else {
+                                return false;
                             };
+                            result
+                        } else {
+                            JumpEdges::absent()
+                        };
                         let else_edge = if let Some(else_state) = else_state
                             && origin + 1 < self.program.blocks().len()
                         {
@@ -1271,6 +1400,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                                 edges: then_edges,
                                 unresolved,
                                 invalid_targets,
+                                invalid_fallback,
                             }
                         } else {
                             Terminator::Branch {
@@ -1280,6 +1410,7 @@ impl<P: FnMut(Progress)> Recovery<'_, P> {
                                 else_edge,
                                 unresolved,
                                 invalid_targets,
+                                invalid_fallback,
                             }
                         });
                     }

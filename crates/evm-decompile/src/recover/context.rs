@@ -1,21 +1,22 @@
-//! Stable stack projection for active and suspended literal continuations.
-//!
-//! Every stack-carried literal JUMPDEST participates, including the active
-//! target: merging it can turn sequential calls sharing an outer continuation
-//! into a false cycle. Computed values and memory never supply tags, even when
-//! their numeric facts happen to be exact.
+//! Partition by stack-carried control literals and by fixed words used for
+//! indirect returns. A discarded stack tail has no influence on later choices.
+mod demand;
 
-use super::Cell;
+use super::state::Cell;
+use crate::U256;
+
+pub(super) use demand::ContextDemand;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ContextKey {
     original: usize,
     height: usize,
     continuations: Vec<(usize, usize)>,
+    memory_returns: Vec<(U256, usize)>,
 }
 
 impl ContextKey {
-    pub(super) fn new(original: usize, stack: &[Cell]) -> Self {
+    pub(super) fn new(original: usize, stack: &[Cell], memory_returns: Vec<(U256, usize)>) -> Self {
         Self {
             original,
             height: stack.len(),
@@ -24,6 +25,7 @@ impl ContextKey {
                 .enumerate()
                 .filter_map(|(slot, cell)| cell.control.map(|pc| (slot, pc)))
                 .collect(),
+            memory_returns,
         }
     }
 }

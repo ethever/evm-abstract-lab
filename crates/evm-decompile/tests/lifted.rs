@@ -696,7 +696,7 @@ fn pop_only_entry_word_and_resolved_jump_address_disappear_from_high_bindings() 
 
 #[test]
 fn unresolved_jump_keeps_a_typed_target_and_explicit_partial_boundary() {
-    let input = Input::new(vec![0x5f, 0x35, 0x56], Fork::Osaka);
+    let input = Input::new(vec![0x5f, 0x35, 0x56, 0x5b, 0x00], Fork::Osaka);
     let artifact = decompile(&input, &Config::default());
     assert_eq!(artifact.completion, Completion::Partial);
     validated(&artifact);

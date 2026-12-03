@@ -16,16 +16,20 @@ fn text(stage: &evm_abstract_protocol::decompile_model::Stage) -> String {
 fn indirect_alternatives_preserve_exception_partial_and_conditional_false_continuations() {
     let mut artifact = fixture::artifact(Strategy::Dispatcher);
     let stage = &mut artifact.stages[1];
-    for (unresolved, invalid_targets) in [
-        (false, vec![U256::from(1)]),
-        (false, vec![]),
-        (true, vec![]),
+    for (unresolved, invalid_targets, invalid_fallback) in [
+        (false, vec![U256::from(1)], false),
+        (false, vec![], false),
+        (false, vec![], true),
+        (true, vec![], false),
+        (true, vec![U256::from(255)], false),
     ] {
+        let has_finite_invalid = !invalid_targets.is_empty();
         stage.ir.blocks[0].terminator = Terminator::Jump {
             target: EntityId(3),
             edges: vec![EntityId(9)],
             unresolved,
             invalid_targets,
+            invalid_fallback,
         };
         stage.ir.structured = Some(StructuredProgram {
             root: StructuredNode {
@@ -60,6 +64,12 @@ fn indirect_alternatives_preserve_exception_partial_and_conditional_false_contin
         assert!(output.contains("} else {\nevm.stop();"), "{output}");
         if unresolved {
             assert!(output.contains("unresolved_target: partial_exit"));
+            if has_finite_invalid {
+                assert!(
+                    output.contains("target 0xff: exception(\"invalid jump destination\");"),
+                    "{output}"
+                );
+            }
         } else {
             assert!(output.contains("otherwise: exception(\"invalid jump destination\")"));
         }
@@ -126,6 +136,7 @@ fn faulting_final_op_is_a_source_attributed_fault_and_jumpi_falloff_is_explicit_
         else_edge: None,
         unresolved: false,
         invalid_targets: vec![],
+        invalid_fallback: false,
     };
     // False fall-off is an AST arm role, distinct from a true partial/invalid
     // boundary that can refer to the same source Branch terminator.

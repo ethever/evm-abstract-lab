@@ -460,6 +460,7 @@ impl<'a, P: FnMut(usize) -> bool> Source<'a, P> {
             condition,
             unresolved: false,
             invalid_targets,
+            invalid_fallback: false,
             ..
         } = &block.terminator
         else {

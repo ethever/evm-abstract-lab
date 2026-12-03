@@ -231,6 +231,7 @@ impl FailureFirstIndex {
                 else_edge: Some(other),
                 unresolved: false,
                 invalid_targets,
+                invalid_fallback: false,
                 ..
             } = &source.terminator
             else {

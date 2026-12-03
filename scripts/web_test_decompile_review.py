@@ -182,7 +182,7 @@ def recovery(context):
     for name, code in [("mixed-targets", "5f35600c5760015f016011565b60155f015b565b005b00"),
                        ("known-targets", "5f35600c5760135f016011565b60155f015b565b005b00"),
                        ("literal-returns", "5f35600a576011600d565b600f5b565b005b00"),
-                       ("unknown-target", "5f3556"),
+                       ("unknown-target", "5f35565b00"),
                        ("jumpi-falloff", "5b5f35600057"),
                        ("fault-add", "01"), ("fault-sstore", "55")]:
         artifact, _ = submit(context, page, canvas, code, name)

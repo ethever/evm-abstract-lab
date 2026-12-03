@@ -299,7 +299,12 @@ fn multi_exit_loop_keeps_the_original_bridge_effects_and_continuation() {
 
 #[test]
 fn unresolved_target_retains_a_partial_boundary_after_observable_prefix() {
-    let input = Input::new(vec![0x60, 9, 0x5f, 0x55, 0x5f, 0x35, 0x56], Fork::Osaka);
+    // Keep an actual possible destination, so the unknown word cannot be
+    // closed as an unconditional invalid jump.
+    let input = Input::new(
+        vec![0x60, 9, 0x5f, 0x55, 0x5f, 0x35, 0x56, 0x5b, 0x00],
+        Fork::Osaka,
+    );
     let artifact = decompile(&input, &Config::default());
     assert_eq!(
         artifact.completion,

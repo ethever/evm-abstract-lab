@@ -333,6 +333,11 @@ pub enum Terminator {
         unresolved: bool,
         /// Proved non-JUMPDEST exceptional targets.
         invalid_targets: Vec<U256>,
+        /// Every target not matched by a known edge is an exceptional halt.
+        /// This represents a non-enumerable invalid remainder without inventing
+        /// an unresolved exit; it is mutually exclusive with `unresolved`.
+        #[serde(skip_serializing_if = "is_false")]
+        invalid_fallback: bool,
     },
     /// EVM nonzero conditional jump, with an independent fallthrough.
     Branch {
@@ -348,6 +353,10 @@ pub enum Terminator {
         unresolved: bool,
         /// Proved non-JUMPDEST exceptional targets.
         invalid_targets: Vec<U256>,
+        /// Every taken target not matched by a known edge is exceptional.
+        /// Mutually exclusive with `unresolved`.
+        #[serde(skip_serializing_if = "is_false")]
+        invalid_fallback: bool,
     },
     /// Normal or revert termination.
     Exit {
@@ -362,7 +371,16 @@ pub enum Terminator {
         reason: String,
     },
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 impl Terminator {
+    /// An explicit invalid-target alternative, finite or non-enumerable.
+    pub fn has_invalid_jump(&self) -> bool {
+        matches!(self, Self::Jump { invalid_targets, invalid_fallback, .. }
+            | Self::Branch { invalid_targets, invalid_fallback, .. }
+            if *invalid_fallback || !invalid_targets.is_empty())
+    }
     /// All represented known edges, without hiding unresolved alternatives.
     pub fn edges(&self) -> Vec<EntityId> {
         match self {

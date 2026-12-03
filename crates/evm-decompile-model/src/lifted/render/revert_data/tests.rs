@@ -44,6 +44,7 @@ fn real_preloads_need_no_guard_scoped_leaf_and_unused_ghosts_cannot_bind_failure
                     else_edge: None,
                     unresolved: true,
                     invalid_targets: vec![],
+                    invalid_fallback: false,
                 },
             },
             Block {

@@ -7,6 +7,7 @@ fn cell(id: u64, value: U256) -> Cell {
         value: EntityId(id),
         abstract_value: AbstractValue::constant(value),
         control: None,
+        cover: None,
     }
 }
 fn bounded(stack: &[Cell]) -> Bounds {
@@ -96,5 +97,67 @@ fn immutable_input_constraints_have_scope_and_join_by_union() {
         Bounds::joined((&left, &[]), (&unknown, &[]), &[], &[], false, false)
             .inputs
             .is_empty()
+    );
+}
+
+#[test]
+fn affine_sum_constraints_do_not_cross_modular_wrap_or_underflow() {
+    let stack = vec![cell(1, U256::ZERO), cell(2, U256::MAX), cell(3, U256::ONE)];
+    let mut proof = bounded(&stack);
+    proof.insert_sum((1, 0, U256::from(32)), U256::MAX);
+    proof.step(
+        0x01,
+        &[stack[2].clone(), stack[1].clone()],
+        &[Some(U256::ONE), Some(U256::MAX)],
+        Some(&cell(4, U256::ZERO)),
+    );
+    assert!(proof.sums.is_empty());
+
+    let stack = vec![
+        cell(1, U256::from(352)),
+        cell(2, U256::ONE),
+        cell(3, U256::ZERO),
+    ];
+    let mut proof = bounded(&stack);
+    proof.insert_sum((0, 2, U256::from(32)), U256::from(352));
+    proof.step(
+        0x03,
+        &[stack[2].clone(), stack[1].clone()],
+        &[Some(U256::ZERO), Some(U256::ONE)],
+        Some(&cell(4, U256::MAX)),
+    );
+    assert!(proof.sums.is_empty());
+}
+
+#[test]
+fn countdown_sum_is_proved_on_each_incoming_state_before_union() {
+    use evm_domain::{EvmNumericAlgebra, ProductAlgebra};
+    let old = vec![cell(1, U256::from(6)), cell(2, U256::from(352))];
+    let new = vec![cell(3, U256::from(5)), cell(4, U256::from(384))];
+    let algebra = ProductAlgebra::default();
+    let joined: Vec<_> = old
+        .iter()
+        .zip(&new)
+        .enumerate()
+        .map(|(slot, (a, b))| Cell {
+            value: EntityId(10 + slot as u64),
+            abstract_value: AbstractValue::from_numeric(
+                algebra.join_numeric(a.abstract_value.numeric(), b.abstract_value.numeric()),
+            ),
+            control: None,
+            cover: None,
+        })
+        .collect();
+    let result = Bounds::joined(
+        (&bounded(&old), &old),
+        (&bounded(&new), &new),
+        &joined,
+        &[None, None],
+        false,
+        true,
+    );
+    assert_eq!(
+        result.sums.get(&(1, 0, U256::from(32))),
+        Some(&U256::from(544))
     );
 }

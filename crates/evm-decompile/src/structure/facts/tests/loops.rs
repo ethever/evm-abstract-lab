@@ -7,6 +7,7 @@ fn jump(edge: u64) -> Terminator {
         edges: vec![id(edge)],
         unresolved: false,
         invalid_targets: vec![],
+        invalid_fallback: false,
     }
 }
 
@@ -18,6 +19,7 @@ fn branch(first: u64, second: u64) -> Terminator {
         else_edge: Some(id(second)),
         unresolved: false,
         invalid_targets: vec![],
+        invalid_fallback: false,
     }
 }
 
@@ -188,12 +190,21 @@ fn pending_unknown_invalid_and_cyclic_failure_alternatives_do_not_widen_the_proo
             edges: vec![id(110)],
             unresolved: true,
             invalid_targets: vec![],
+            invalid_fallback: false,
         },
         Terminator::Jump {
             target: id(99),
             edges: vec![id(110)],
             unresolved: false,
             invalid_targets: vec![crate::U256::from(1)],
+            invalid_fallback: false,
+        },
+        Terminator::Jump {
+            target: id(99),
+            edges: vec![id(110)],
+            unresolved: false,
+            invalid_targets: vec![],
+            invalid_fallback: true,
         },
         jump(110),
     ] {
@@ -201,6 +212,7 @@ fn pending_unknown_invalid_and_cyclic_failure_alternatives_do_not_widen_the_proo
             &terminator,
             Terminator::Jump {
                 unresolved: false,
+                invalid_fallback: false,
                 invalid_targets,
                 ..
             } if invalid_targets.is_empty()

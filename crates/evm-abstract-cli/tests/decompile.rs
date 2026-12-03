@@ -298,7 +298,7 @@ fn local_code_produces_structured_output_and_inspectable_json_without_a_world() 
 
 #[test]
 fn unknown_indirect_jump_retains_a_result_but_returns_incomplete_exit_code() {
-    let output = run(&["--hex", "5f3556", "--format", "json"]);
+    let output = run(&["--hex", "5f35565b00", "--format", "json"]);
     assert_eq!(
         output.status.code(),
         Some(2),

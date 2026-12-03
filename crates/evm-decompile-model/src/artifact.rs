@@ -289,6 +289,24 @@ impl Artifact {
     /// Lightweight version admission. Full source/proof certification belongs
     /// to core; older advertised schemas cannot opt in to newer semantic fields.
     pub fn admits_schema(&self) -> bool {
+        if self.stages.iter().any(|stage| {
+            stage.ir.blocks.iter().any(|block| {
+                matches!(
+                    block.terminator,
+                    crate::Terminator::Jump {
+                        invalid_fallback: true,
+                        unresolved,
+                        ..
+                    } | crate::Terminator::Branch {
+                        invalid_fallback: true,
+                        unresolved,
+                        ..
+                    } if unresolved || self.schema_version < 13
+                )
+            })
+        }) {
+            return false;
+        }
         if self.schema_version < 12
             && self.stages.iter().any(|s| {
                 s.ir.lifted
@@ -374,6 +392,7 @@ impl Artifact {
         }
         match self.schema_version {
             crate::SCHEMA_VERSION => true,
+            12 => true,
             11 => true,
             10 => true,
             9 => true,

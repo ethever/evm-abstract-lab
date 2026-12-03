@@ -83,7 +83,7 @@ fn partial_is_preserved_but_cancellation_limits_and_wrong_inputs_are_not_results
         Cache::persistent(directory.config()).unwrap(),
     ] {
         let settings = DecompileSettings::default();
-        let mut value = artifact(&[0x5f, 0x35, 0x56]);
+        let mut value = artifact(&[0x5f, 0x35, 0x56, 0x5b, 0x00]);
         let key = cache
             .remember(&value.input.runtime_bytecode, &settings)
             .unwrap();
@@ -145,6 +145,14 @@ fn corrupt_and_other_engine_records_recompute_without_losing_the_saved_source() 
     let cache = Cache::persistent(directory.config()).unwrap();
     let key = cache.remember(&[0], &settings).unwrap();
     cache.publish(&key, &value, || false).unwrap();
+    let mut stale_schema = value.clone();
+    stale_schema.schema_version = evm_decompile::SCHEMA_VERSION - 1;
+    assert!(stale_schema.admits_schema());
+    assert!(matches!(
+        cache.publish(&key, &stale_schema, || false),
+        Err(Error::Integrity)
+    ));
+    assert_eq!(*cache.result(&key).unwrap().unwrap(), value);
     let group = directory.0.join("v1").join(key.name());
     let file = fs::read_dir(&group)
         .unwrap()
