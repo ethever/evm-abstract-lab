@@ -15,12 +15,7 @@ fn header() -> (Producer, Builder<impl FnMut(Progress)>) {
         ],
         Fork::Osaka,
     );
-    let mut owner = Builder::new(
-        &input,
-        &Config::default(),
-        &Cancellation::new(),
-        quiet,
-    );
+    let mut owner = Builder::new(&input, &Config::default(), &Cancellation::new(), quiet);
     let decoded = Program::decode_with_fork(&input.runtime_bytecode, Fork::Osaka).unwrap();
     let producer = compute(&decoded, &mut owner).unwrap().remove(0).unwrap();
     (producer, owner)
