@@ -415,7 +415,13 @@ pub(super) fn natural_loops(
             };
             if let Some(follow) = follow {
                 for exit in exits {
-                    let bridge = reachable(ir, Some(exit), Some(follow));
+                    let bridge = reachable(Some(exit), Some(follow), |id, todo| {
+                        todo.extend(
+                            facts.successors[facts.blocks[&id]]
+                                .iter()
+                                .map(|&i| ir.blocks[i].id),
+                        );
+                    });
                     if bridge.contains(&lp.header) {
                         return false;
                     }

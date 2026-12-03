@@ -181,8 +181,22 @@ fn node_size(n: &StructuredNode) -> usize {
     }
 }
 
-fn prune(ir: &mut Ir) {
-    let live = reachable(ir, ir.entry, None);
+pub(crate) fn prune(ir: &mut Ir) {
+    // Recovery can have speculative edges in the table. Only the source block's
+    // final terminator selects successors; an edge table row alone cannot.
+    let blocks: BTreeMap<_, _> = ir.blocks.iter().map(|b| (b.id, b)).collect();
+    let targets: BTreeMap<_, _> = ir.edges.iter().map(|e| (e.id, e.to)).collect();
+    let live = reachable(ir.entry, None, |id, todo| {
+        if let Some(b) = blocks.get(&id) {
+            todo.extend(
+                b.terminator
+                    .edges()
+                    .iter()
+                    .filter_map(|e| targets.get(e))
+                    .copied(),
+            );
+        }
+    });
     ir.blocks.retain(|b| live.contains(&b.id));
     let edges: BTreeSet<_> = ir
         .blocks
@@ -218,22 +232,15 @@ fn prune(ir: &mut Ir) {
     });
 }
 pub(crate) fn reachable(
-    ir: &Ir,
     start: Option<EntityId>,
     stop: Option<EntityId>,
+    mut push_successors: impl FnMut(EntityId, &mut Vec<EntityId>),
 ) -> BTreeSet<EntityId> {
     let mut seen = BTreeSet::new();
     let mut todo: Vec<_> = start.into_iter().collect();
     while let Some(id) = todo.pop() {
-        if Some(id) == stop || !seen.insert(id) {
-            continue;
-        }
-        if let Some(b) = ir.block(id) {
-            for e in b.terminator.edges() {
-                if let Some(e) = ir.edge(e) {
-                    todo.push(e.to);
-                }
-            }
+        if Some(id) != stop && seen.insert(id) {
+            push_successors(id, &mut todo);
         }
     }
     seen

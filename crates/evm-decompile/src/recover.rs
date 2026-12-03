@@ -221,41 +221,10 @@ pub(crate) fn run(owner: &mut Builder<impl FnMut(Progress)>) -> bool {
     {
         return false;
     }
-    let reached: std::collections::BTreeSet<_> = recovery
-        .states
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.is_some())
-        .map(|(i, _)| recovery.ir.blocks[i].id)
-        .collect();
-    recovery.ir.blocks.retain(|b| reached.contains(&b.id));
-    let operations: std::collections::BTreeSet<_> = recovery
-        .ir
-        .blocks
-        .iter()
-        .flat_map(|b| &b.operations)
-        .map(|o| o.id)
-        .collect();
-    let word_outputs: std::collections::BTreeSet<_> = recovery
-        .ir
-        .blocks
-        .iter()
-        .flat_map(|b| &b.operations)
-        .flat_map(|o| o.outputs.iter().copied())
-        .collect();
-    recovery.ir.values.retain(|v| match v.kind {
-        ValueKind::Operation { operation, .. }
-        | ValueKind::Effect {
-            operation: Some(operation),
-        }
-        | ValueKind::Memory {
-            operation: Some(operation),
-        } => operations.contains(&operation),
-        ValueKind::Parameter { block, .. }
-        | ValueKind::MemoryParameter { block }
-        | ValueKind::EffectParameter { block } => reached.contains(&block),
-        _ => word_outputs.contains(&v.id),
-    });
+    // Discovery retains context edges and conservative entry joins throughout the
+    // fixed point. A later transfer may prove an arm infeasible. Publish only
+    // the graph reachable through the final terminators, including their SSA data.
+    crate::transform::prune(&mut recovery.ir);
     for block in &recovery.ir.blocks {
         if block.terminator.is_partial() {
             recovery.owner.partial();
