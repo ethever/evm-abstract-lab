@@ -572,4 +572,80 @@ mod tests {
         assert!(!trace(&format!("60017f{}525f56", "ff".repeat(32))).invalid_jump); // Memory expansion fails first.
         assert!(trace("5f56").invalid_jump); // A taken jump to a non-JUMPDEST.
     }
+    #[test]
+    fn a_checked_branch_proves_the_truth_of_its_carried_operand() {
+        // x = calldata[0:32]. Branch on x (or ISZERO(x)) after a DUP,
+        // then test the surviving x at a successor with a fresh SSA parameter.
+        for hex in [
+            "5f3580600b575b600d57005b005b00",   // false arm implies x == 0
+            "5f358060085750005b600d57005b00",   // true arm implies x != 0
+            "5f3580600c575b5b600e57005b005b00", // cross a second ordinary fallthrough
+            "5f358015600c575b600e57005b005b00", // false ISZERO(x) implies x != 0
+        ] {
+            let report = Report::check(&artifact(hex), true, &[case(0), case(1)]);
+            assert!(
+                report.exact_complete,
+                "{hex}: {:?}",
+                report.rejected_witnesses
+            );
+        }
+    }
+
+    #[test]
+    fn converging_opposite_arms_do_not_prove_one_branch_direction() {
+        // Both edges of the entry JUMPI pass x to the very same JUMPDEST/parameter.
+        // Distinct input cases reach it with opposite truth values.
+        for pretend_true in [false, true] {
+            let mut a = artifact("5f35806006575b600b57005b00");
+            assert!(Report::check(&a, true, &[case(0), case(1)]).exact_complete);
+            let ir = &mut baseline_mut(&mut a).ir;
+            let block = ir
+                .blocks
+                .iter_mut()
+                .find(|b| b.source.unwrap().pc == 6)
+                .unwrap();
+            let Terminator::Branch {
+                target,
+                then_edges,
+                else_edge: Some(zero),
+                ..
+            } = block.terminator.clone()
+            else {
+                panic!()
+            };
+            block.terminator = if pretend_true {
+                ir.edges.retain(|e| e.id != zero);
+                Terminator::Jump {
+                    target,
+                    edges: then_edges,
+                    unresolved: false,
+                    invalid_targets: vec![],
+                    invalid_fallback: false,
+                }
+            } else {
+                ir.edges.retain(|e| !then_edges.contains(&e.id));
+                Terminator::Fallthrough { edge: zero }
+            };
+            let report = Report::check(&a, true, &[case(1)]);
+            assert!(!report.source_checked && !report.exact_complete);
+        }
+    }
+
+    #[test]
+    fn a_taken_backedge_cannot_constrain_the_initial_loop_parameter() {
+        let mut a = artifact("5f356005565b8060055700");
+        let program =
+            evm_bytecode::Program::decode_with_fork(&a.input.runtime_bytecode, a.input.fork)
+                .unwrap();
+        let ir = &baseline_mut(&mut a).ir;
+        let loop_parameter = ir
+            .blocks
+            .iter()
+            .find(|b| b.source.unwrap().pc == 5)
+            .unwrap()
+            .parameters[0];
+        let mut upper = upper::Checker::new(ir, &program);
+        assert!(!upper.must_be_zero(loop_parameter));
+        assert!(!upper.must_be_nonzero(loop_parameter));
+    }
 }

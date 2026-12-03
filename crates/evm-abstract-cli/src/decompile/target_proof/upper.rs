@@ -1,6 +1,7 @@
 //! Independent, deliberately incomplete upper-bound checker. It evaluates raw
 //! decoded opcodes and predecessor arguments; wire ValueFacts and the producer's
 //! list of discovered target witnesses are not premises.
+mod predicate;
 use evm_bytecode::{Instruction, Program};
 use evm_decompile::{Block, Edge, EntityId, Ir, Operation, U256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +33,9 @@ pub(super) struct Checker<'a> {
     incoming: BTreeMap<EntityId, Vec<&'a Edge>>,
     raw: BTreeMap<usize, &'a Instruction>,
     cache: BTreeMap<EntityId, Bound>,
+    // Only a raw two-arm conditional may introduce a zero/nonzero premise.
+    arms: BTreeMap<EntityId, predicate::Arm>,
+    truth_cache: BTreeMap<(EntityId, bool), bool>,
     active: BTreeSet<EntityId>,
     entry: Option<EntityId>,
     bytes: &'a [u8],
@@ -64,6 +68,8 @@ impl<'a> Checker<'a> {
                 .map(|op| (op.pc, op))
                 .collect(),
             cache: BTreeMap::new(),
+            arms: predicate::original_arms(ir),
+            truth_cache: BTreeMap::new(),
             active: BTreeSet::new(),
             entry: ir.entry,
             bytes: decoded.bytes(),
@@ -77,12 +83,7 @@ impl<'a> Checker<'a> {
         invalid: &[U256],
         invalid_fallback: bool,
     ) -> (bool, &'static str) {
-        if last.opcode == 0x57
-            && last
-                .inputs
-                .get(1)
-                .is_some_and(|id| self.word(*id).single() == Some(U256::ZERO))
-        {
+        if last.opcode == 0x57 && last.inputs.get(1).is_some_and(|id| self.must_be_zero(*id)) {
             return (true, "zero conditional");
         }
         let Some(id) = last.inputs.first() else {
@@ -108,10 +109,10 @@ impl<'a> Checker<'a> {
         }
     }
     pub(super) fn must_be_zero(&mut self, id: EntityId) -> bool {
-        self.word(id).single() == Some(U256::ZERO)
+        self.proves_truth(id, false)
     }
     pub(super) fn must_be_nonzero(&mut self, id: EntityId) -> bool {
-        matches!(self.word(id),Bound::Words(xs) if !xs.is_empty() && xs.iter().all(|x|*x!=U256::ZERO))
+        self.proves_truth(id, true)
     }
     fn word(&mut self, id: EntityId) -> Bound {
         if let Some(b) = self.cache.get(&id) {
