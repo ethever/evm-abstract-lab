@@ -177,10 +177,12 @@ def recovery(context):
         click_control(page, canvas, "Edit input", role="action")
         ui_control(page, draft, role="bytecode-value")
         artifacts.append(artifact["id"])
-    # ADD clears literal control tags before the common JUMP at PC0x12, so
-    # these remain real finite indirect choices under precise literal recovery.
-    for name, code in [("mixed-targets", "5f35600c5760015f016011565b60155f015b565b005b00"),
-                       ("known-targets", "5f35600c5760135f016011565b60155f015b565b005b00"),
+    # The initial return buffer is empty. Adding its runtime size keeps these
+    # choices in one indirect context; adding a code-local PUSH0 instead
+    # yields two distinct proved return addresses.
+    for name, code in [("mixed-targets", "5f35600c5760013d016011565b60153d015b565b005b00"),
+                       ("known-targets", "5f35600c5760133d016011565b60153d015b565b005b00"),
+                       ("computed-returns", "5f35600c5760135f016011565b60155f015b565b005b00"),
                        ("literal-returns", "5f35600a576011600d565b600f5b565b005b00"),
                        ("unknown-target", "5f35565b00"),
                        ("jumpi-falloff", "5b5f35600057"),
@@ -223,6 +225,19 @@ def recovery(context):
             edit_control(page, canvas, "Original PC", f"0x{jump_pc:x}")
             click_control(page, canvas, "Go to original PC", role="action")
             selected_row(page, "decompile-source", "JUMP ")
+        elif name == "computed-returns":
+            assert artifact["completion"] == "complete", artifact["diagnostics"]
+            for kind in ["baseline", "structured"]:
+                at_stage = stage(artifact, kind)
+                contexts = blocks_at_pc(at_stage, 0x11)
+                assert len(contexts) == 2, contexts
+                seen = set()
+                for block in contexts:
+                    targets = constant_words(at_stage, block["parameters"][0])
+                    assert len(targets) == 1, targets
+                    finite_jump(at_stage, block, targets)
+                    seen.update(targets)
+                assert seen == {0x13, 0x15}, seen
         elif name == "literal-returns":
             literal_shared_returns(page, canvas, artifact)
         elif name == "unknown-target":
