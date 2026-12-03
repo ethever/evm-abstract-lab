@@ -8,7 +8,7 @@ use crate::{
 };
 
 fn quiet(_: Progress) {}
-fn header() -> (Producer, Builder<fn(Progress)>) {
+fn header() -> (Producer, Builder<impl FnMut(Progress)>) {
     let input = Input::new(
         vec![
             0x5b, 0x90, 0x80, 0x60, 16, 0x1c, 0x90, 0x61, 0xff, 0xff, 0x16, 0x56,
@@ -19,7 +19,7 @@ fn header() -> (Producer, Builder<fn(Progress)>) {
         &input,
         &Config::default(),
         &Cancellation::new(),
-        quiet as fn(Progress),
+        quiet,
     );
     let decoded = Program::decode_with_fork(&input.runtime_bytecode, Fork::Osaka).unwrap();
     let producer = compute(&decoded, &mut owner).unwrap().remove(0).unwrap();
