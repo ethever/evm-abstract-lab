@@ -223,12 +223,16 @@ pub(super) fn run(
     initial_mode: Profile,
 ) -> io::Result<Option<(u64, u64, u64)>> {
     let (done, signal) = UnixStream::pair()?;
-    thread::scope(|scope| {
-        let task = thread::Builder::new()
+    let mut batch = None;
+    let mut console_result = Ok(());
+    thread::scope(|scope| -> io::Result<()> {
+        let abort = schedule.abort_on_drop();
+        let batch = &mut batch;
+        thread::Builder::new()
             .name("batch-feed".into())
             .spawn_scoped(scope, move || {
                 let _signal_on_drop = signal;
-                pool.execute(schedule)
+                *batch = Some(pool.execute(schedule));
             })?;
         let mut console = Console {
             cpus,
@@ -237,16 +241,16 @@ pub(super) fn run(
             memory: pool.memory,
             mode: initial_mode,
         };
-        let result = console.listen(pool, &done);
-        if result.is_err() {
+        console_result = console.listen(pool, &done);
+        if console_result.is_err() {
             schedule.drain();
         }
-        let batch = task
-            .join()
-            .map_err(|_| io::Error::other("batch supervisor panicked"))??;
-        result?;
-        Ok(batch)
-    })
+        abort.disarm();
+        Ok(())
+    })?;
+    let batch = batch.ok_or_else(|| io::Error::other("batch supervisor returned no result"))??;
+    console_result?;
+    Ok(batch)
 }
 
 #[cfg(test)]

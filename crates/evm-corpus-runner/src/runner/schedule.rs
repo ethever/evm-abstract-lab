@@ -34,6 +34,27 @@ pub(super) struct Schedule<T> {
     draining: AtomicBool,
 }
 
+/// Keep this guard inside the scoped callback so unwinding aborts admission
+/// before `thread::scope` waits for its children. Successful paths disarm it.
+pub(super) struct AbortOnDrop<'a, T> {
+    schedule: &'a Schedule<T>,
+    armed: bool,
+}
+
+impl<T> AbortOnDrop<'_, T> {
+    pub(super) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl<T> Drop for AbortOnDrop<'_, T> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.schedule.abort();
+        }
+    }
+}
+
 impl<T> Schedule<T> {
     pub(super) fn new(initial: usize, max: usize) -> Self {
         assert!(initial > 0 && initial <= max);
@@ -55,6 +76,13 @@ impl<T> Schedule<T> {
 
     pub(super) fn max_jobs(&self) -> usize {
         self.max
+    }
+
+    pub(super) fn abort_on_drop(&self) -> AbortOnDrop<'_, T> {
+        AbortOnDrop {
+            schedule: self,
+            armed: true,
+        }
     }
 
     pub(super) fn set_jobs(&self, jobs: usize) -> io::Result<()> {
@@ -148,7 +176,13 @@ impl<T> Schedule<T> {
     }
 
     pub(super) fn abort(&self) {
-        let mut state = self.state.lock().expect("schedule lock");
+        self.draining.store(true, Ordering::Release);
+        // Cleanup must still wake waiters if the original panic poisoned this
+        // lock. No queued work is admitted after an abort.
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.aborted = true;
         self.notify_all();
     }
@@ -208,11 +242,18 @@ mod tests {
         schedule.send(()).unwrap();
         schedule.send(()).unwrap();
         thread::scope(|scope| {
-            let producer = scope.spawn(|| schedule.send(()));
-            let parked = scope.spawn(|| schedule.next(1, false));
+            let (produced, producer_result) = mpsc::channel();
+            let (stopped, parked_result) = mpsc::channel();
+            let shared = &schedule;
+            scope.spawn(move || produced.send(shared.send(())).unwrap());
+            scope.spawn(move || {
+                stopped
+                    .send(matches!(shared.next(1, false), Next::Done))
+                    .unwrap()
+            });
             schedule.abort();
-            assert!(producer.join().unwrap().is_err());
-            assert!(matches!(parked.join().unwrap(), Next::Done));
+            assert!(producer_result.recv().unwrap().is_err());
+            assert!(parked_result.recv().unwrap());
         });
     }
 
@@ -229,5 +270,75 @@ mod tests {
             schedule.finished();
         }
         assert!(matches!(schedule.next(0, true), Next::Done));
+    }
+
+    // A subprocess observes real unwinding without catching an erased panic
+    // payload in this crate. The observer aborts on timeout as a test fallback,
+    // so a broken guard reports a failure instead of hanging the test suite.
+    fn check_unwind(stage: &str, test: &str) {
+        const FIXTURE: &str = "EVM_CORPUS_UNWIND_FIXTURE";
+        const WOKEN: &str = "producer and idle lane stopped before scope exit";
+        if std::env::var_os(FIXTURE).as_deref() == Some(std::ffi::OsStr::new(stage)) {
+            let schedule = Schedule::new(1, 2);
+            schedule.send(()).unwrap();
+            schedule.send(()).unwrap();
+            thread::scope(|scope| {
+                let abort = schedule.abort_on_drop();
+                let (done, results) = mpsc::channel();
+                let shared = &schedule;
+                let produced = done.clone();
+                scope.spawn(move || produced.send(shared.send(()).is_err()).unwrap());
+                scope.spawn(move || {
+                    done.send(matches!(shared.next(1, false), Next::Done))
+                        .unwrap();
+                });
+                scope.spawn(move || {
+                    let producer = results.recv_timeout(Duration::from_secs(2));
+                    let idle = results.recv_timeout(Duration::from_secs(2));
+                    shared.abort();
+                    assert_eq!(
+                        producer,
+                        Ok(true),
+                        "producer remained blocked during unwind"
+                    );
+                    assert_eq!(idle, Ok(true), "idle lane remained blocked during unwind");
+                    eprintln!("{WOKEN}");
+                });
+                if stage == "lane" {
+                    scope.spawn(|| {
+                        let _abort = schedule.abort_on_drop();
+                        panic!("lane fixture panic");
+                    });
+                    abort.disarm();
+                } else {
+                    panic!("reader fixture panic");
+                }
+            });
+            unreachable!("the fixture must propagate its panic");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(FIXTURE, stage)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "scope discarded its panic");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(WOKEN), "{stderr}");
+    }
+
+    #[test]
+    fn reader_unwind_aborts_before_scope_joins() {
+        check_unwind(
+            "reader",
+            "runner::schedule::tests::reader_unwind_aborts_before_scope_joins",
+        );
+    }
+
+    #[test]
+    fn lane_unwind_aborts_before_scope_joins() {
+        check_unwind(
+            "lane",
+            "runner::schedule::tests::lane_unwind_aborts_before_scope_joins",
+        );
     }
 }

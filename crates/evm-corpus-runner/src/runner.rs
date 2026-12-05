@@ -290,37 +290,29 @@ impl Pool<'_> {
     }
 
     fn execute(&self, schedule: &Schedule<Job>) -> io::Result<Option<(u64, u64, u64)>> {
-        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-        thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for lane in 0..schedule.max_jobs() {
-                let handle = thread::Builder::new().spawn_scoped(scope, move || {
-                    let result = catch_unwind(AssertUnwindSafe(|| self.process(lane, schedule)))
-                        .unwrap_or_else(|_| {
-                            Err(io::Error::other("batch supervisor thread panicked"))
-                        });
-                    if result.is_err() {
-                        schedule.abort();
+        let mut lanes: Vec<_> = (0..schedule.max_jobs()).map(|_| None).collect();
+        let source = thread::scope(|scope| {
+            let abort = schedule.abort_on_drop();
+            for (lane, result) in lanes.iter_mut().enumerate() {
+                thread::Builder::new().spawn_scoped(scope, move || {
+                    let abort = schedule.abort_on_drop();
+                    *result = Some(self.process(lane, schedule));
+                    if matches!(result, Some(Ok(()))) {
+                        abort.disarm();
                     }
-                    result
-                });
-                match handle {
-                    Ok(handle) => handles.push(handle),
-                    Err(err) => {
-                        schedule.abort();
-                        return Err(err);
-                    }
-                }
+                })?;
             }
-            let source = catch_unwind(AssertUnwindSafe(|| self.feed(schedule)));
+            let source = self.feed(schedule);
             schedule.close();
-            for handle in handles {
-                handle
-                    .join()
-                    .map_err(|_| io::Error::other("batch supervisor thread panicked"))??;
-            }
-            source.unwrap_or_else(|panic| resume_unwind(panic))
-        })
+            abort.disarm();
+            source
+        });
+        // The scope has joined every lane. Typed result slots preserve ordinary
+        // I/O errors in lane order; panics propagate through the scope itself.
+        for result in lanes.into_iter().flatten() {
+            result?;
+        }
+        source
     }
 }
 

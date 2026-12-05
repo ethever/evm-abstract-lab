@@ -25,8 +25,9 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::Duration,
 };
 
@@ -151,8 +152,7 @@ pub struct WorkerConfig {
 struct Worker {
     child: Child,
     socket: UnixStream,
-    stop_stderr: Arc<AtomicBool>,
-    stderr: Option<JoinHandle<io::Result<Vec<u8>>>>,
+    stderr: Option<StderrDrain>,
 }
 
 impl Worker {
@@ -175,15 +175,9 @@ impl Worker {
         let mut worker = Self {
             child,
             socket,
-            stop_stderr: Arc::default(),
             stderr: None,
         };
-        let stop_stderr = Arc::clone(&worker.stop_stderr);
-        worker.stderr = Some(
-            thread::Builder::new()
-                .name("corpus-stderr".into())
-                .spawn(move || stderr_tail(pipe, &stop_stderr))?,
-        );
+        worker.stderr = Some(StderrDrain::start(pipe)?);
         let mut link = Deadline::new(&worker.socket, Duration::from_secs(15))?;
         let handshake = (|| {
             wire::write_frame(&mut link, setup)?;
@@ -227,11 +221,8 @@ impl Worker {
             self.child.kill()?;
         }
         let status = self.child.wait()?;
-        self.stop_stderr.store(true, Ordering::Release);
         let tail = match self.stderr.take() {
-            Some(handle) => handle
-                .join()
-                .map_err(|_| io::Error::other("stderr reader panicked"))??,
+            Some(drain) => drain.finish()?,
             None => Vec::new(),
         };
         Ok((status, String::from_utf8_lossy(&tail).into_owned(), killed))
@@ -241,6 +232,49 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+struct StderrDrain {
+    stop: Arc<AtomicBool>,
+    done: Receiver<io::Result<Vec<u8>>>,
+}
+
+impl StderrDrain {
+    fn start(pipe: impl Read + AsFd + Send + 'static) -> io::Result<Self> {
+        let stop = Arc::default();
+        let reader_stop = Arc::clone(&stop);
+        let (finished, done) = mpsc::sync_channel(1);
+        // The result channel also reports a reader that exits without sending.
+        // It avoids JoinHandle's dynamically typed panic payload and puts a
+        // deadline around shutdown, including unexpected reader stalls.
+        thread::Builder::new()
+            .name("corpus-stderr".into())
+            .spawn(move || {
+                let result = stderr_tail(pipe, &reader_stop);
+                let _ = finished.send(result);
+            })?;
+        Ok(Self { stop, done })
+    }
+
+    fn finish(self) -> io::Result<Vec<u8>> {
+        self.stop.store(true, Ordering::Release);
+        match self.done.recv_timeout(Duration::from_secs(1)) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(io::Error::other("stderr reader exited without a result"))
+            }
+            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "stderr reader did not stop before its deadline",
+            )),
+        }
+    }
+}
+
+impl Drop for StderrDrain {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
     }
 }
 
