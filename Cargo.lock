@@ -2635,6 +2635,7 @@ dependencies = [
  "evm-abstract-notation",
  "evm-abstract-protocol",
  "evm-bytecode",
+ "evm-corpus-runner",
  "evm-decompile",
  "revm",
  "serde",
@@ -2725,6 +2726,18 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "evm-corpus-runner"
+version = "0.4.0"
+dependencies = [
+ "alloy-primitives",
+ "clap",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
 ]
 
 [[package]]

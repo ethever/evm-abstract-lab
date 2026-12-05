@@ -76,6 +76,25 @@ let
         + lib.optionalString (mode.target != "wasm") (import ./cargo-bindgen.nix { inherit pkgs; });
       src = configurations.configuredSource [ name ] mode configuration;
       cargoExtraArgs = "--locked ${configurations.packageArgs name mode configuration}";
+    }
+    //
+      lib.optionalAttrs
+        (
+          builtins.elem name [
+            "evm-abstract-cli"
+            "evm-corpus-runner"
+          ]
+          && pkgs.stdenv.hostPlatform.isLinux
+          && mode.target == "native"
+        )
+        {
+          EVM_BATCH_DUCKDB = lib.getExe pkgs.duckdb;
+        }
+    // lib.optionalAttrs (name == "evm-corpus-runner") {
+      meta = common.meta // {
+        description = "Run isolated decompiler workers over a code-hash corpus";
+        mainProgram = "evm-corpus-runner";
+      };
     };
   mkArtifacts =
     args:

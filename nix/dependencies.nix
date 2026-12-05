@@ -20,6 +20,7 @@ in
   developmentTools = with pkgs; [
     cargo-nextest
     graphviz
+    duckdb
     jq
     nixfmt
     taplo

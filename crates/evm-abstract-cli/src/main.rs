@@ -1,5 +1,7 @@
 //! CLI 只负责参数、文件和输出；分析与渲染逻辑在库中，便于逐层学习和复用。
 
+#[cfg(target_os = "linux")]
+mod batch;
 mod decompile;
 mod defaults;
 mod error;
@@ -50,6 +52,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Audit exact jump targets for a DuckDB worklist in parallel and retain failures.
+    #[cfg(target_os = "linux")]
+    DecompileBatch {
+        #[command(flatten)]
+        args: Box<batch::StrictBatchArgs>,
+    },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    BatchWorker,
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    BatchLauncher(evm_corpus_runner::worker::LaunchArgs),
     /// Decompile runtime bytecode locally, retaining structured IR and transformation origins.
     Decompile {
         #[command(flatten)]
@@ -245,6 +259,8 @@ impl Command {
             Self::Analyze { args, .. } => Some(&args.numeric),
             Self::Cfg { args, .. } | Self::Ssa { args, .. } => Some(&args.numeric),
             Self::Explain { args } => Some(&args.numeric),
+            #[cfg(target_os = "linux")]
+            Self::DecompileBatch { .. } | Self::BatchWorker | Self::BatchLauncher(_) => None,
             Self::Disasm { .. } | Self::Decompile { .. } => None,
         }
     }
@@ -279,6 +295,15 @@ fn execute(command: Command, control: &Control) -> Result<(String, bool), CliErr
     control.scope(|| {
         let Some(numeric) = command.numeric() else {
             let (input, format) = match command {
+                #[cfg(target_os = "linux")]
+                Command::DecompileBatch { args } => return Ok((batch::run(*args)?, true)),
+                #[cfg(target_os = "linux")]
+                Command::BatchWorker => {
+                    batch::serve()?;
+                    return Ok((String::new(), true));
+                }
+                #[cfg(target_os = "linux")]
+                Command::BatchLauncher(args) => match evm_corpus_runner::worker::launch(args)? {},
                 Command::Disasm { input, format } => (input, format),
                 Command::Decompile { args } => return decompile::run(*args, control),
                 _ => unreachable!("execution commands select a numeric algebra"),
@@ -354,6 +379,10 @@ fn execute_with<D: EvmNumericAlgebra>(
     // able to export its recorded prefix under the normal application policy.
     let mut reporting = WorkBudget::new(defaults::DEFAULT_POSTPROCESS_WORK);
     let (output, complete) = match command {
+        #[cfg(target_os = "linux")]
+        Command::DecompileBatch { .. } | Command::BatchWorker | Command::BatchLauncher(_) => {
+            unreachable!("batch commands are dispatched before numeric execution")
+        }
         Command::Analyze {
             args,
             format,

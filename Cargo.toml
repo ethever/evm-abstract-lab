@@ -12,6 +12,7 @@ members = [
     "crates/evm-abstract-server",
     "crates/evm-abstract-web",
     "crates/evm-bytecode",
+    "crates/evm-corpus-runner",
     "crates/evm-domain",
     "crates/evm-resource",
     "crates/snapshot-state",
