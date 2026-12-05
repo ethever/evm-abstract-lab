@@ -79,10 +79,23 @@ let
     }
     //
       lib.optionalAttrs
-        (name == "evm-abstract-cli" && pkgs.stdenv.hostPlatform.isLinux && mode.target == "native")
+        (
+          builtins.elem name [
+            "evm-abstract-cli"
+            "evm-corpus-runner"
+          ]
+          && pkgs.stdenv.hostPlatform.isLinux
+          && mode.target == "native"
+        )
         {
           EVM_BATCH_DUCKDB = lib.getExe pkgs.duckdb;
-        };
+        }
+    // lib.optionalAttrs (name == "evm-corpus-runner") {
+      meta = common.meta // {
+        description = "Run isolated decompiler workers over a code-hash corpus";
+        mainProgram = "evm-corpus-runner";
+      };
+    };
   mkArtifacts =
     args:
     import ./cargo-artifacts.nix (

@@ -1,5 +1,8 @@
 //! Failed runtimes from a completed lower-budget run, in checkpoint order.
-use super::store;
+use super::{
+    store,
+    wire::{self, Protocol},
+};
 use alloy_primitives::{B256, hex, keccak256, map::B256Set};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,6 +55,7 @@ pub(super) struct Source {
     part_rows: u64,
     digests: Vec<String>,
     identity: Value,
+    protocol: Protocol,
 }
 
 impl Source {
@@ -63,10 +67,12 @@ impl Source {
             io::Error::other(format!("cannot lock previous batch for reading: {e}"))
         })?;
         let run = fs::read(directory.join("run.json"))?;
-        let config: Value = serde_json::from_slice(&run)?;
-        if config["schema"] != 1 {
-            return Err(invalid("unsupported previous batch schema"));
-        }
+        let config = wire::parse_json(&run)?;
+        let protocol = match config["schema"].as_u64() {
+            Some(1) => Protocol::V1,
+            Some(2) if config["protocol"] == 2 => Protocol::V2,
+            _ => return Err(invalid("unsupported previous batch schema")),
+        };
         let part_rows = config["part_rows"]
             .as_u64()
             .filter(|n| *n > 0)
@@ -77,7 +83,7 @@ impl Source {
                 format!("a completed previous batch requires summary.json: {e}"),
             )
         })?;
-        let summary: Summary = serde_json::from_slice(&summary_file)?;
+        let summary: Summary = serde_json::from_value(wire::parse_json(&summary_file)?)?;
         if summary.succeeded.checked_add(summary.failed) != Some(summary.unique_runtimes)
             || summary
                 .newly_processed
@@ -126,6 +132,7 @@ impl Source {
             part_rows,
             digests,
             identity,
+            protocol,
         })
     }
 
@@ -152,6 +159,8 @@ impl Source {
                     path.display()
                 ));
             }
+            store::validate_retry_part(&data, self.protocol)
+                .map_err(|e| format!("invalid previous part {index}: {e}"))?;
             let part: Part<'_> = serde_json::from_slice(&data)
                 .map_err(|e| format!("invalid previous part {index}: {e}"))?;
             let count = part.failures.len() as u64;

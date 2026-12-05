@@ -1,12 +1,44 @@
 //! Compress repeated occurrences while retaining a representative for each
 //! distinct diagnostic code and failed validation predicate.
+use evm_corpus_runner::worker::{Metrics, Outcome, Protocol};
 use evm_decompile::{
     Artifact, Cancellation, Completion, Config, Diagnostic, Input, StageKind, TextExportStatus,
     ValidationStatus, decompile_with_cancel, export_text,
 };
 use serde_json::{Value, json};
 
-pub(super) fn classify(input: &Input, config: &Config) -> Option<Value> {
+pub(super) enum Assessment {
+    Rendered { target_gap: Option<Value> },
+    Failed(Value),
+}
+
+impl Assessment {
+    pub(super) fn outcome(self, protocol: Protocol) -> Outcome {
+        match self {
+            Self::Failed(reason) => Outcome::Failed(reason),
+            Self::Rendered { target_gap } => match protocol {
+                Protocol::V1 => {
+                    target_gap.map_or_else(|| Outcome::Completed(Metrics::new()), Outcome::Failed)
+                }
+                Protocol::V2 => {
+                    let exact = target_gap.is_none();
+                    let mut metrics = Metrics::from([
+                        ("rendered_contracts".into(), 1),
+                        ("exact_target_contracts".into(), u64::from(exact)),
+                        ("unproved_target_contracts".into(), u64::from(!exact)),
+                    ]);
+                    if let Some(gap) = target_gap {
+                        let kind = gap["kind"].as_str().expect("typed target proof reason");
+                        metrics.insert(format!("{kind}_contracts"), 1);
+                    }
+                    Outcome::Completed(metrics)
+                }
+            },
+        }
+    }
+}
+
+pub(super) fn assess(input: &Input, config: &Config) -> Assessment {
     let cancel = Cancellation::default();
     let artifact = decompile_with_cancel(input, config, &cancel);
     let stage = artifact.current();
@@ -21,7 +53,9 @@ pub(super) fn classify(input: &Input, config: &Config) -> Option<Value> {
             let text_status = export_text(&artifact, &cancel).status;
             match text_status {
                 TextExportStatus::Complete => {
-                    return crate::decompile::batch_target_failure(&artifact);
+                    return Assessment::Rendered {
+                        target_gap: crate::decompile::batch_target_failure(&artifact),
+                    };
                 }
                 TextExportStatus::Limited => "text_export_limited",
                 TextExportStatus::Cancelled => "text_export_cancelled",
@@ -33,7 +67,7 @@ pub(super) fn classify(input: &Input, config: &Config) -> Option<Value> {
         Completion::Limited => "limited",
         Completion::Failed => "failed",
     };
-    Some(reason(&artifact, kind))
+    Assessment::Failed(reason(&artifact, kind))
 }
 
 fn clipped(text: &str) -> (&str, bool) {
@@ -107,18 +141,32 @@ mod tests {
     fn complete_pipeline_without_a_reachable_target_witness_is_a_batch_failure() {
         // CALLVALUE branches to PC 5; the default zero-value transaction only follows the fallthrough.
         let code = vec![0x34, 0x60, 0x05, 0x57, 0x00, 0x5b, 0x00];
-        let reason = classify(&Input::new(code, Fork::Osaka), &Config::default()).unwrap();
+        let input = Input::new(code, Fork::Osaka);
+        let Outcome::Failed(reason) = assess(&input, &Config::default()).outcome(Protocol::V1)
+        else {
+            panic!("strict audit accepted an unwitnessed target")
+        };
         assert_eq!(reason["kind"], "missing_reachability_witness");
         assert_eq!(reason["missing_target_pc"], 5);
+        let Outcome::Completed(metrics) = assess(&input, &Config::default()).outcome(Protocol::V2)
+        else {
+            panic!("the complete text export should have a quality observation")
+        };
+        assert_eq!(metrics["unproved_target_contracts"], 1);
     }
 
     #[test]
     fn complete_text_is_discarded_and_partial_retains_location() {
         let config = Config::default();
-        assert!(classify(&Input::new(vec![0x00], Fork::Osaka), &config).is_none());
+        assert!(matches!(
+            assess(&Input::new(vec![0x00], Fork::Osaka), &config),
+            Assessment::Rendered { target_gap: None }
+        ));
         // JUMP to CALLDATALOAD(0) has an unresolved destination.
         let input = Input::new(vec![0x5f, 0x35, 0x56, 0x5b, 0], Fork::Osaka);
-        let reason = classify(&input, &config).unwrap();
+        let Assessment::Failed(reason) = assess(&input, &config) else {
+            panic!("expected a partial product")
+        };
         assert_eq!(reason["kind"], "partial");
         assert!(
             reason["diagnostics"]

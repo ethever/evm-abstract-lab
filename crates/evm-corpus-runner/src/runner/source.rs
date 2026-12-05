@@ -1,5 +1,5 @@
 //! Acquisition and identity of the first pass and of subsequent failure-only passes.
-use super::{BatchArgs, input, retry};
+use super::{BatchArgs, input, ladder, retry};
 use alloy_primitives::{hex, keccak256};
 use serde_json::{Value, json};
 use std::{io, os::unix::fs::MetadataExt, path::PathBuf};
@@ -34,6 +34,7 @@ impl Worklist {
     pub(super) fn scan(
         &self,
         args: &BatchArgs,
+        resources_only: bool,
         mut visit: impl FnMut([u8; 32], Vec<u8>) -> Result<(), String>,
     ) -> Result<u64, String> {
         match self {
@@ -53,7 +54,17 @@ impl Worklist {
                     visit(h, code)
                 },
             ),
-            Self::Failures(source) => source.scan(|h, code, _kind| visit(h, code)),
+            Self::Failures(source) => {
+                let mut selected = 0;
+                source.scan(|hash, code, kind| {
+                    if !resources_only || ladder::resource_failure(kind) {
+                        visit(hash, code)?;
+                        selected += 1;
+                    }
+                    Ok(())
+                })?;
+                Ok(selected)
+            }
         }
     }
 }

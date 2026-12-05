@@ -3,6 +3,25 @@
   "description": "Derivation identity assertions; these are regression expectations, not the development check selector's dependency map.",
   "cases": [
     {
+      "name": "corpus-runner-isolation",
+      "description": "The Linux batch entry depends on the runner; independent decompiler and web packages do not.",
+      "mutations": [
+        {
+          "path": "crates/evm-corpus-runner/src/runner/worker.rs",
+          "append": "\n// Corpus worker boundary probe.\n"
+        }
+      ],
+      "changed": [
+        "tests-evm-corpus-runner",
+        "release-build-evm-corpus-runner"
+      ],
+      "unchanged": [
+        "tests-evm-decompile",
+        "tests-evm-abstract-web",
+        "release-build-evm-abstract-server"
+      ]
+    },
+    {
       "name": "readme-only",
       "description": "Markdown contents affect offline documentation links and preserve every code and browser check.",
       "mutations": [

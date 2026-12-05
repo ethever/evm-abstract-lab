@@ -2,6 +2,7 @@
 use super::{
     ladder,
     store::{self, Failure},
+    wire::{self, Metrics, Protocol, merge_metrics},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -12,7 +13,7 @@ use std::{
     sync::Mutex,
 };
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Candidate {
     contracts: u64,
     code_hash: String,
@@ -20,16 +21,20 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn include(&mut self, hash: &str, part: &str, n: u64) {
-        self.contracts += n;
+    fn include(&mut self, hash: &str, part: &str, n: u64) -> io::Result<()> {
+        self.contracts = self
+            .contracts
+            .checked_add(n)
+            .ok_or_else(|| io::Error::other("candidate count overflow"))?;
         if (hash, part) < (&self.code_hash, &self.part) {
             self.code_hash = hash.to_owned();
             self.part = part.to_owned();
         }
+        Ok(())
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub(super) struct FailureCounts {
     by_kind: BTreeMap<String, u64>,
     by_triage: BTreeMap<String, u64>,
@@ -81,49 +86,65 @@ impl FailureCounts {
                             code_hash: f.code_hash.clone(),
                             part: part.clone(),
                         })
-                        .include(&f.code_hash, &part, 1);
+                        .include(&f.code_hash, &part, 1)
+                        .expect("part failure count fits u64");
                 }
             }
         }
         s
     }
 
-    fn merge(&mut self, other: Self) {
+    fn merge(&mut self, other: Self) -> io::Result<()> {
         for (a, b) in [
             (&mut self.by_kind, other.by_kind),
             (&mut self.by_triage, other.by_triage),
             (&mut self.by_validation, other.by_validation),
             (&mut self.by_diagnostic, other.by_diagnostic),
         ] {
-            for (k, n) in b {
-                *a.entry(k).or_default() += n;
-            }
+            merge_metrics(a, &b)?;
         }
         for (k, c) in other.candidate_examples {
-            self.candidate_examples
-                .entry(k)
-                .and_modify(|old| old.include(&c.code_hash, &c.part, c.contracts))
-                .or_insert(c);
+            match self.candidate_examples.entry(k) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => entry
+                    .get_mut()
+                    .include(&c.code_hash, &c.part, c.contracts)?,
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(c);
+                }
+            }
         }
+        Ok(())
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Serialize)]
+struct MetricExample {
+    code_hash: String,
+    part: String,
+}
+
+#[derive(Clone, Default)]
 struct Totals {
     completed: u64,
     failed: u64,
     reused: u64,
     counts: FailureCounts,
+    metrics: Metrics,
+    metric_examples: BTreeMap<String, MetricExample>,
 }
 
 impl Totals {
-    fn report(&self) -> Value {
+    fn report(&self, protocol: Protocol) -> Value {
         let mut out = json!(&self.counts);
-        out["acceptance"] = super::ACCEPTANCE.into();
+        out["acceptance"] = protocol.acceptance().into();
         out["checkpointed"] = self.completed.into();
         out["succeeded"] = (self.completed - self.failed).into();
         out["failed"] = self.failed.into();
         out["previously_checkpointed"] = self.reused.into();
+        if protocol == Protocol::V2 {
+            out["metrics"] = json!(&self.metrics);
+            out["metric_examples"] = json!(&self.metric_examples);
+        }
         out
     }
 }
@@ -131,14 +152,15 @@ impl Totals {
 pub(super) struct Progress {
     path: PathBuf,
     floor: u64,
+    protocol: Protocol,
     totals: Mutex<Totals>,
 }
 
 impl Progress {
-    pub(super) fn open(output: &Path) -> io::Result<Self> {
+    pub(super) fn open(output: &Path, protocol: Protocol) -> io::Result<Self> {
         let path = output.join("progress.json");
         let floor = match fs::read(&path) {
-            Ok(data) => serde_json::from_slice::<Value>(&data)?["checkpointed"]
+            Ok(data) => wire::parse_json(&data)?["checkpointed"]
                 .as_u64()
                 .ok_or_else(|| io::Error::other("invalid live progress count"))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
@@ -147,27 +169,65 @@ impl Progress {
         Ok(Self {
             path,
             floor,
+            protocol,
             totals: Mutex::default(),
         })
     }
 
     pub(super) fn record(
         &self,
+        index: u64,
         inputs: usize,
-        failed: usize,
         counts: FailureCounts,
+        metrics: Metrics,
+        metric_examples: BTreeMap<String, String>,
         reused: bool,
     ) -> io::Result<()> {
         // Each part has already been published. Serialize aggregation and publication
         // together so out-of-order completions cannot overwrite a newer snapshot.
         let mut t = self.totals.lock().expect("progress lock");
         let before = t.completed;
-        t.completed += inputs as u64;
-        t.failed += failed as u64;
-        if reused {
-            t.reused += inputs as u64;
+        let failed = counts
+            .by_kind
+            .values()
+            .try_fold(0u64, |total, count| total.checked_add(*count))
+            .ok_or_else(|| io::Error::other("part failure count overflow"))?;
+        if failed > inputs as u64 {
+            return Err(io::Error::other("live progress failures exceed inputs"));
         }
-        t.counts.merge(counts);
+        let mut next = t.clone();
+        next.completed = next
+            .completed
+            .checked_add(inputs as u64)
+            .ok_or_else(|| io::Error::other("live input count overflow"))?;
+        next.failed = next
+            .failed
+            .checked_add(failed)
+            .ok_or_else(|| io::Error::other("live failure count overflow"))?;
+        if reused {
+            next.reused = next
+                .reused
+                .checked_add(inputs as u64)
+                .ok_or_else(|| io::Error::other("live reuse count overflow"))?;
+        }
+        next.counts.merge(counts)?;
+        merge_metrics(&mut next.metrics, &metrics)?;
+        let part = format!("parts/{index:08}.json");
+        for (key, hash) in metric_examples {
+            next.metric_examples
+                .entry(key)
+                .and_modify(|example| {
+                    if (&hash, &part) < (&example.code_hash, &example.part) {
+                        example.code_hash = hash.clone();
+                        example.part = part.clone();
+                    }
+                })
+                .or_insert_with(|| MetricExample {
+                    code_hash: hash,
+                    part: part.clone(),
+                });
+        }
+        *t = next;
         if before / 4096 < t.completed / 4096 {
             eprintln!(
                 "{} runtimes checkpointed, {} failures",
@@ -175,7 +235,7 @@ impl Progress {
             );
         }
         if t.completed >= self.floor && (before == 0 || before / 1024 < t.completed / 1024) {
-            store::publish(&self.path, &t.report())?;
+            store::publish(&self.path, &t.report(self.protocol))?;
         }
         Ok(())
     }
@@ -190,9 +250,9 @@ impl Progress {
         // Quitting during the scan of earlier parts must not move the last
         // published progress counter backwards.
         if t.completed < self.floor {
-            return Ok(serde_json::from_slice(&fs::read(self.path)?)?);
+            return wire::parse_json(&fs::read(self.path)?);
         }
-        let report = t.report();
+        let report = t.report(self.protocol);
         store::publish(&self.path, &report)?;
         Ok(report)
     }
@@ -202,42 +262,11 @@ impl Progress {
         if t.completed != expected || t.completed < self.floor {
             return Err(io::Error::other("incomplete batch checkpoint accounting"));
         }
-        let report = t.report();
+        let report = t.report(self.protocol);
         store::publish(&self.path, &report)?;
         Ok((report, t.reused))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn examples_are_deterministic_and_count_each_contract_once_per_predicate() {
-        let f = |hash: &str| Failure {
-            code_hash: hash.into(),
-            bytecode: "0x00".into(),
-            reason: json!({"kind":"partial","failed_validation":[{"check":"edge"},{"check":"edge"}]}),
-        };
-        let mut high = FailureCounts::from_failures(9, &[f("0xbb")]);
-        let low = FailureCounts::from_failures(7, &[f("0xaa")]);
-        high.merge(low);
-        let c = &high.candidate_examples["validation/edge"];
-        assert_eq!(
-            (&*c.code_hash, &*c.part, c.contracts),
-            ("0xaa", "parts/00000007.json", 2)
-        );
-        assert_eq!(high.by_validation["edge"], 2);
-        assert_eq!(high.by_triage["potential_engine_defect"], 2);
-        let exhausted = Failure {
-            code_hash: "0x00".into(),
-            bytecode: "0x00".into(),
-            reason: json!({"kind":"memory_error"}),
-        };
-        assert!(
-            FailureCounts::from_failures(0, &[exhausted])
-                .candidate_examples
-                .is_empty()
-        );
-    }
-}
+mod tests;

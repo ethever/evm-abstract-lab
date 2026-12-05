@@ -1,6 +1,10 @@
 //! Apply increasing per-worker memory ceilings to the failures of each preceding run.
-use super::{BatchArgs, run_once, source::Worklist, store};
-use clap::ValueEnum;
+use super::{
+    BatchArgs, acceptance, run_once,
+    source::Worklist,
+    store,
+    worker::{self, Metrics, Protocol, WorkerConfig},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -38,19 +42,19 @@ fn tiers(bytes: &[u8]) -> io::Result<Vec<Tier>> {
     Ok(steps)
 }
 
+/// Only budgets that can improve at a later memory tier enter the version 2 frontier.
+pub(super) fn resource_failure(kind: &str) -> bool {
+    matches!(
+        kind,
+        "memory_error" | "timeout" | "limited" | "resource_limited" | "text_export_limited"
+    )
+}
+
 /// One exclusive classification per failed runtime. Individual validation and diagnostic
 /// predicates remain available independently for overlapping evidence.
 pub(super) fn triage(reason: &Value) -> &'static str {
     let kind = reason["kind"].as_str().unwrap_or_default();
-    if matches!(
-        kind,
-        "memory_error"
-            | "timeout"
-            | "limited"
-            | "cancelled"
-            | "text_export_limited"
-            | "text_export_cancelled"
-    ) {
+    if resource_failure(kind) || matches!(kind, "cancelled" | "text_export_cancelled") {
         return "resource_or_interruption";
     }
     let diagnostic = |code: &str| {
@@ -102,14 +106,24 @@ fn publish(path: &Path, value: &impl Serialize) -> io::Result<()> {
     File::open(path.parent().expect("ladder output parent"))?.sync_all()
 }
 
-fn plan_identity(args: &BatchArgs) -> io::Result<Value> {
+fn plan_identity(args: &BatchArgs, worker: &WorkerConfig) -> io::Result<Value> {
     let source = Worklist::open(args)?.identity(args)?;
-    Ok(json!({
-        "acceptance": super::ACCEPTANCE,
-        "binary_sha256":store::file_sha256(Path::new("/proc/self/exe"))?,
-        "source":source,"limit":args.limit,"fork":args.fork,"execution_domain":args.execution_domain.to_possible_value()
-            .expect("domain is visible").get_name(),"timeout_seconds":args.timeout_seconds,
-    }))
+    let binary = store::file_sha256(&worker.executable)?;
+    Ok(match worker.protocol {
+        Protocol::V1 => {
+            let domain = worker.setup["config"]["execution_domain"]
+                .as_str()
+                .unwrap_or("generic")
+                .replace('_', "-");
+            json!({"acceptance":super::ACCEPTANCE,"binary_sha256":binary,
+                "source":source,"limit":args.limit,"fork":worker.setup["fork"],
+                "execution_domain":domain,"timeout_seconds":args.timeout_seconds})
+        }
+        Protocol::V2 => json!({"schema":2,"protocol":2,"acceptance":acceptance(worker.protocol),
+            "worker_sha256":binary,"options":worker.setup["options"],"source":source,"limit":args.limit,
+            "timeout_seconds":args.timeout_seconds,"part_rows":super::PART_ROWS,"part_bytes":super::PART_BYTES,
+            "retry_filter":"resource_failures"}),
+    })
 }
 
 fn initialize(root: &Path, spec: &Path, plan: Plan) -> io::Result<File> {
@@ -179,6 +193,16 @@ struct StageCounts {
     failed: u64,
     by_kind: BTreeMap<String, u64>,
     by_triage: BTreeMap<String, u64>,
+    #[serde(default)]
+    metrics: Metrics,
+    #[serde(default)]
+    metric_examples: BTreeMap<String, MetricExample>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct MetricExample {
+    code_hash: String,
+    part: String,
 }
 
 fn sum(hist: &BTreeMap<String, u64>) -> Option<u64> {
@@ -200,14 +224,83 @@ fn check_counts(summary: &Value, previous_failed: Option<u64>) -> io::Result<Sta
     Ok(c)
 }
 
-pub(super) fn run(args: BatchArgs, spec: &Path) -> io::Result<String> {
+fn add_counts(target: &mut BTreeMap<String, u64>, name: &str, count: u64) -> io::Result<()> {
+    let total = target.entry(name.to_owned()).or_default();
+    *total = total
+        .checked_add(count)
+        .ok_or_else(|| invalid("memory ladder count overflow"))?;
+    Ok(())
+}
+
+/// The resource frontier is replaced at each tier. Failures outside that
+/// frontier keep their original evidence in an earlier completed stage.
+#[derive(Default)]
+struct Terminal {
+    by_kind: BTreeMap<String, u64>,
+    by_triage: BTreeMap<String, u64>,
+}
+
+impl Terminal {
+    fn advance(&mut self, counts: &StageCounts, protocol: Protocol) -> io::Result<(u64, Self)> {
+        if protocol == Protocol::V1 {
+            return Ok((
+                counts.failed,
+                Self {
+                    by_kind: counts.by_kind.clone(),
+                    by_triage: counts.by_triage.clone(),
+                },
+            ));
+        }
+        let mut retry = 0u64;
+        let mut frontier_kind = BTreeMap::new();
+        for (kind, count) in &counts.by_kind {
+            if resource_failure(kind) {
+                retry = retry
+                    .checked_add(*count)
+                    .ok_or_else(|| invalid("memory ladder count overflow"))?;
+                add_counts(&mut frontier_kind, kind, *count)?;
+            } else {
+                add_counts(&mut self.by_kind, kind, *count)?;
+            }
+        }
+        for (name, count) in &counts.by_triage {
+            let retained = if name == "resource_or_interruption" {
+                count
+                    .checked_sub(retry)
+                    .ok_or_else(|| invalid("invalid resource failure classification"))?
+            } else {
+                *count
+            };
+            if retained > 0 {
+                add_counts(&mut self.by_triage, name, retained)?;
+            }
+        }
+        let mut frontier = Self {
+            by_kind: self.by_kind.clone(),
+            by_triage: self.by_triage.clone(),
+        };
+        for (kind, count) in frontier_kind {
+            add_counts(&mut frontier.by_kind, &kind, count)?;
+        }
+        if retry > 0 {
+            add_counts(&mut frontier.by_triage, "resource_or_interruption", retry)?;
+        }
+        Ok((retry, frontier))
+    }
+}
+
+pub(super) fn run(args: BatchArgs, spec: &Path, worker: &WorkerConfig) -> io::Result<String> {
     let steps = tiers(&fs::read(spec)?)?;
     let _lock = initialize(
         &args.output,
         spec,
         Plan {
-            schema: 1,
-            config: plan_identity(&args)?,
+            schema: if worker.protocol == Protocol::V1 {
+                1
+            } else {
+                2
+            },
+            config: plan_identity(&args, worker)?,
             tiers: steps.clone(),
         },
     )?;
@@ -223,12 +316,14 @@ pub(super) fn run(args: BatchArgs, spec: &Path) -> io::Result<String> {
     let mut statuses = Vec::new();
     let mut previous: Option<(PathBuf, u64)> = None;
     let mut total = 0;
+    let mut terminal = Terminal::default();
+    let mut metrics = Metrics::default();
+    let mut metric_examples: BTreeMap<String, MetricExample> = BTreeMap::new();
     for (i, step) in steps.iter().enumerate() {
         let mut stage = args.clone();
         stage.memory_ladder = None;
-        stage.output = args
-            .output
-            .join(format!("tier-{:02}-{}mib", i + 1, step.memory_mib));
+        let tier_name = format!("tier-{:02}-{}mib", i + 1, step.memory_mib);
+        stage.output = args.output.join(&tier_name);
         stage.jobs = Some(step.jobs);
         stage.memory_mib = step.memory_mib;
         if let Some((dir, _)) = &previous {
@@ -245,8 +340,23 @@ pub(super) fn run(args: BatchArgs, spec: &Path) -> io::Result<String> {
             step.memory_mib,
             step.jobs
         );
-        let summary = run_once(stage)?;
+        let summary = run_once(stage, worker, i > 0 && worker.protocol == Protocol::V2)?;
         let counts = check_counts(&summary, previous.as_ref().map(|(_, n)| *n))?;
+        worker::merge_metrics(&mut metrics, &counts.metrics)?;
+        for (name, example) in &counts.metric_examples {
+            let example = MetricExample {
+                code_hash: example.code_hash.clone(),
+                part: format!("{tier_name}/{}", example.part),
+            };
+            metric_examples
+                .entry(name.clone())
+                .and_modify(|old| {
+                    if (&example.code_hash, &example.part) < (&old.code_hash, &old.part) {
+                        *old = example.clone();
+                    }
+                })
+                .or_insert(example);
+        }
         if i == 0 {
             total = counts.unique_runtimes;
         }
@@ -254,12 +364,23 @@ pub(super) fn run(args: BatchArgs, spec: &Path) -> io::Result<String> {
             json!({"tier":i+1,"memory_mib":step.memory_mib,"jobs":step.jobs,
             "output":output,"summary":summary}),
         );
-        previous = Some((output, counts.failed));
-        let complete = counts.failed == 0 || i + 1 == steps.len();
-        let status = json!({"schema":1,"acceptance":super::ACCEPTANCE,"state":if complete {"complete"}else{"running"},
-            "input_unique_runtimes":total, "cumulative_succeeded":total-counts.failed,
-            "remaining_failed":counts.failed,"completed_stages":statuses,
-            "terminal_by_kind":counts.by_kind,"terminal_by_triage":counts.by_triage});
+        let (retry, frontier) = terminal.advance(&counts, worker.protocol)?;
+        let remaining =
+            sum(&frontier.by_kind).ok_or_else(|| invalid("memory ladder count overflow"))?;
+        let succeeded = total
+            .checked_sub(remaining)
+            .ok_or_else(|| invalid("memory ladder failure count exceeds inputs"))?;
+        previous = Some((output, retry));
+        let complete = retry == 0 || i + 1 == steps.len();
+        let mut status = json!({"schema":if worker.protocol == Protocol::V1 {1} else {2},
+            "acceptance":acceptance(worker.protocol),"state":if complete {"complete"}else{"running"},
+            "input_unique_runtimes":total, "cumulative_succeeded":succeeded,
+            "remaining_failed":remaining,"completed_stages":statuses,
+            "terminal_by_kind":frontier.by_kind,"terminal_by_triage":frontier.by_triage});
+        if worker.protocol == Protocol::V2 {
+            status["metrics"] = json!(metrics);
+            status["metric_examples"] = json!(metric_examples);
+        }
         // Earlier stages revisit their committed parts on restart. Preserve the last
         // published frontier while those stages are being checked.
         if complete || statuses.len() >= recorded {
@@ -324,5 +445,38 @@ mod tests {
             triage(&json!({"kind":"partial","diagnostics":[{"code":"stack_overflow"}]})),
             "other_incomplete"
         );
+    }
+
+    #[test]
+    fn version_two_retries_resources_and_retains_other_terminal_failures() {
+        let first = check_counts(
+            &json!({"source_rows":5,"unique_runtimes":5,"succeeded":1,"failed":4,
+            "by_kind":{"timeout":2,"worker_panic":1,"cancelled":1},
+            "by_triage":{"resource_or_interruption":3,"potential_engine_defect":1}}),
+            None,
+        )
+        .unwrap();
+        let mut terminal = Terminal::default();
+        let (retry, frontier) = terminal.advance(&first, Protocol::V2).unwrap();
+        assert_eq!(retry, 2);
+        assert_eq!(sum(&frontier.by_kind), Some(4));
+        assert!(!resource_failure("cancelled"));
+
+        let next = check_counts(
+            &json!({"source_rows":2,"unique_runtimes":2,"succeeded":1,"failed":1,
+            "by_kind":{"memory_error":1},"by_triage":{"resource_or_interruption":1}}),
+            Some(retry),
+        )
+        .unwrap();
+        let (retry, frontier) = terminal.advance(&next, Protocol::V2).unwrap();
+        assert_eq!(retry, 1);
+        assert_eq!(sum(&frontier.by_kind), Some(3));
+        assert_eq!(frontier.by_kind["worker_panic"], 1);
+        assert_eq!(frontier.by_kind["cancelled"], 1);
+        assert_eq!(frontier.by_triage["resource_or_interruption"], 2);
+
+        let (retry, frontier) = Terminal::default().advance(&first, Protocol::V1).unwrap();
+        assert_eq!(retry, 4);
+        assert_eq!(frontier.by_kind, first.by_kind);
     }
 }

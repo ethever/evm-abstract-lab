@@ -50,6 +50,9 @@ in
   packages =
     dylint.packages
     // web.packages
+    // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      inherit (build.release.packages) evm-corpus-runner;
+    }
     // {
       default = build.release.package;
     };

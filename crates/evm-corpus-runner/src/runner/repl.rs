@@ -3,6 +3,7 @@ use super::{
     Job, Pool, Schedule,
     affinity::{Affinity, Profile},
     available_memory,
+    worker::Protocol,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
@@ -87,8 +88,12 @@ impl Console<'_> {
             Profile::Full => "full".to_owned(),
             Profile::Cores(count) => format!("cores {count}"),
         };
+        let passed_label = match pool.worker.protocol {
+            Protocol::V1 => "严格通过",
+            Protocol::V2 => "完成",
+        };
         eprintln!(
-            "模式 {mode} | CPU {} | worker 目标 {target}/{ceiling}，在途 {active} | 本次已核对 {processed}，严格通过 {passed}，失败 {failed}",
+            "模式 {mode} | CPU {} | worker 目标 {target}/{ceiling}，在途 {active} | 本次已核对 {processed}，{passed_label} {passed}，失败 {failed}",
             self.cpus.describe(self.mode)
         );
     }
@@ -135,7 +140,11 @@ impl Console<'_> {
         let stdin = io::stdin();
         let prompt = || -> io::Result<()> {
             if stdin.is_terminal() {
-                eprint!("strict> ");
+                let prompt = match pool.worker.protocol {
+                    Protocol::V1 => "strict> ",
+                    Protocol::V2 => "corpus> ",
+                };
+                eprint!("{prompt}");
                 io::stderr().flush()?;
             }
             Ok(())
