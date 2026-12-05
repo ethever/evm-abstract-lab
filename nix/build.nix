@@ -76,7 +76,13 @@ let
         + lib.optionalString (mode.target != "wasm") (import ./cargo-bindgen.nix { inherit pkgs; });
       src = configurations.configuredSource [ name ] mode configuration;
       cargoExtraArgs = "--locked ${configurations.packageArgs name mode configuration}";
-    };
+    }
+    //
+      lib.optionalAttrs
+        (name == "evm-abstract-cli" && pkgs.stdenv.hostPlatform.isLinux && mode.target == "native")
+        {
+          EVM_BATCH_DUCKDB = lib.getExe pkgs.duckdb;
+        };
   mkArtifacts =
     args:
     import ./cargo-artifacts.nix (

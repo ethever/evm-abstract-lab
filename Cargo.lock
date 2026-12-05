@@ -2637,8 +2637,10 @@ dependencies = [
  "evm-bytecode",
  "evm-decompile",
  "revm",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "thiserror 2.0.21",
 ]
 

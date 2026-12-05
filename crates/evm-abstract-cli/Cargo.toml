@@ -29,6 +29,10 @@ serde.workspace            = true
 serde_json.workspace       = true
 thiserror.workspace        = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix         = { version = "=1.1.5", features = ["event", "process", "thread"] }
+sha2.workspace = true
+
 [dev-dependencies]
 evm-abstract-notation = { path = "../evm-abstract-notation" }
 

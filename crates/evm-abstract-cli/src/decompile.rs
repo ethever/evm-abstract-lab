@@ -2,6 +2,7 @@
 
 mod target_proof;
 use crate::{Input, error::CliError};
+pub(crate) use target_proof::batch_target_failure;
 #[derive(Clone, Copy, ValueEnum)]
 enum DecompileFormat {
     Text,

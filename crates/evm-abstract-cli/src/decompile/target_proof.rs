@@ -100,6 +100,37 @@ impl Site {
             && (!self.exceptional_candidate || self.exceptional_witness.is_some())
     }
 }
+
+/// Audit a batch product after the worker has checked its complete text export.
+pub(crate) fn batch_target_failure(artifact: &Artifact) -> Option<serde_json::Value> {
+    let report = Report::check(artifact, true, &proposals(&artifact.input));
+    if report.exact_complete {
+        return None;
+    }
+    use serde_json::json;
+    let reason = if !report.pipeline_complete {
+        json!({ "kind": "pipeline_incomplete" })
+    } else if let Some(failure) = report.source_failure {
+        json!({ "kind": "independent_source_check_unproved", "pc": failure.pc, "detail": failure.reason })
+    } else if let Some(site) = report.sites.iter().find(|site| !site.covered) {
+        json!({ "kind": "target_upper_bound_unproved", "pc": site.source_pc, "block": site.block, "detail": site.upper_evidence })
+    } else if let Some((case, detail)) = report.rejected_witnesses.first() {
+        json!({ "kind": "rejected_witness", "case": case, "detail": detail })
+    } else if let Some(site) = report.sites.iter().find(|site| !site.exact()) {
+        let target = site.destinations.iter().find(|d| d.witness.is_none());
+        json!({
+            "kind": "missing_reachability_witness",
+            "pc": site.source_pc,
+            "block": site.block,
+            "missing_target_pc": target.map(|d| d.pc),
+            "missing_invalid_jump": site.exceptional_candidate && site.exceptional_witness.is_none()
+        })
+    } else {
+        json!({ "kind": "target_proof_incomplete" })
+    };
+    Some(reason)
+}
+
 #[derive(Serialize)]
 pub(super) struct Report {
     artifact_id: evm_decompile::ArtifactId,
@@ -380,6 +411,20 @@ mod tests {
             calldata: Bytes::from(vec![x]),
             ..Case::default()
         }
+    }
+
+    #[test]
+    fn batch_acceptance_matches_the_default_target_proof() {
+        let exact = artifact("5f355f1a565b005b00");
+        assert!(Report::check(&exact, true, &proposals(&exact.input)).exact_complete);
+        assert!(batch_target_failure(&exact).is_none());
+        let missing = artifact("3a15600657005b00");
+        let proof = Report::check(&missing, true, &proposals(&missing.input));
+        assert!(proof.pipeline_complete && !proof.exact_complete);
+        let reason = batch_target_failure(&missing).unwrap();
+        assert_eq!(reason["kind"], "missing_reachability_witness");
+        assert_eq!(reason["pc"], 4);
+        assert_eq!(reason["missing_target_pc"], 6);
     }
 
     #[test]
